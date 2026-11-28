@@ -98,11 +98,13 @@ def disc_step(
     capacity: np.ndarray,
     p: DiscParameters,
     brake: BrakeParameters,
+    drag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Disc temperatures, degC, (n, 4) in WHEELS order, at the end of a step from `temp` at its
-    start; `capacity` is each disc's heat capacity, J/K, (n, 4)."""
+    start; `capacity` is each disc's heat capacity, J/K, (n, 4); `drag`, (n, 4) N, a fault's
+    resisting force at each wheel (disc_heating_power)."""
     held = held_steps(speed, next_speed)
-    power = disc_heating_power(brake_force, step_distance, held, brake)
+    power = disc_heating_power(brake_force, step_distance, held, brake, drag)
     tau = disc_cooling_tau((speed + next_speed) / 2, p)[..., None]
     decay = -np.expm1(-PHYSICS_DT / tau)  # 1 - e^(-DT/tau)
     return temp - (temp - ambient) * decay + power / capacity * tau * decay

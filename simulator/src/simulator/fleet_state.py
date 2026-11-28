@@ -20,13 +20,16 @@ Per step, for the slots with a trip in progress (an ended slot keeps its state):
 
     1. trips starting at k: parked cooling from the ignition off (model/thermal.py), new road,
        curve tracker and sensor noise stream of the trip, s = v = 0
-    2. drive.step with the curvature kappa_k of the previous step
+    2. drive.step with the curvature kappa_k of the previous step and the caliper drag of the
+       physical faults active at k (faults.py), which acts while the wheel turns
     3. curve tracker at s_(k+1), kappa_(k+1); steering_state(kappa_k, kappa_(k+1), v_k)
-    4. axle slip from the step's forces; wheel speed readings at v_k and the yaw rate
+    4. axle slip from the step's forces, the drag on its axle; wheel speed readings at v_k and
+       the yaw rate
     5. held step, master cylinder pressure, brake switch
     6. pedal demand at v_k, accelerator pedal
     7. gear from the carried gear at v_k, engine speed
-    8. sample of the temperatures, tyre pressures and odometer at t_k, then their updates
+    8. sample of the temperatures, tyre pressures and odometer at t_k, then their updates (the
+       drag's work heats its disc)
     9. sensor layer on the true values, then the brake ECU on the encoded measured wheel speeds,
        yaw rate and steering angle with the brake switch (reference speed, ABS, TCS, ESC)
    10. the sample; slots whose trip ended record their ignition off and schedule the next trip
@@ -37,7 +40,7 @@ ambient (no EPS thermal model). dtcs come with the fault overlay.
 """
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,6 +48,7 @@ import numpy as np
 from simulator.catalogue import Catalogue, catalogue
 from simulator.config_files import sensors, van_model
 from simulator.constants import PHYSICS_DT, SECONDS_PER_DAY
+from simulator.faults import FaultOverlay
 from simulator.fleet import Vehicle, draw_vehicle_parameters, fleet_config
 from simulator.model import drive, ecu
 from simulator.model.brakes import (
@@ -87,6 +91,7 @@ from simulator.profile.day_plan import DayPlan, draw_day_plan
 from simulator.profile.road import Road
 from simulator.profile.speed_plan import DriverParameters, SpeedPlanner
 from simulator.profile_config import drive_profile, duty_cycle, effective_shift_end_latest
+from simulator.scenarios import Scenario, resolve
 from simulator.sensors import (
     SensorNoise,
     SensorParameters,
@@ -188,11 +193,16 @@ class FleetSimulation:
     """The vehicles of `vehicles`, one slot each, driven day after day from one root seed.
 
     `plan_day(root_seed, vehicle_id, day)` gives each vehicle's day plan: plan_from_duty in
-    production; tests inject short plans through it.
+    production; tests inject short plans through it. `scenarios` are the fault scenarios of the
+    run (scenarios.py), resolved against `vehicles` with the root seed (ConfigError if refused).
     """
 
     def __init__(
-        self, root_seed: int, vehicles: tuple[Vehicle, ...], plan_day: PlanDay = plan_from_duty
+        self,
+        root_seed: int,
+        vehicles: tuple[Vehicle, ...],
+        plan_day: PlanDay = plan_from_duty,
+        scenarios: Sequence[Scenario] = (),
     ):
         model, profile, duty = van_model(), drive_profile(), duty_cycle()
         self.root_seed = root_seed
@@ -207,6 +217,9 @@ class FleetSimulation:
         self.radius = np.array([d.tyre_rolling_radius for d in drawn])
         self.capacity = np.array([d.disc_heat_capacity for d in drawn])
         self.cold_pressure = np.array([d.tyre_pressure_nominal for d in drawn]) * BAR
+        self.faults = FaultOverlay(
+            self.vehicle_ids, resolve(scenarios, vehicles, root_seed), self.radius
+        )
         self.planner = SpeedPlanner(n, self.p.driver)
         self.tracker = CurveTracker(n)
         self.noise = SensorNoise(n, self.p.sensors)
@@ -295,10 +308,15 @@ class FleetSimulation:
         p = self.p
         self._start_trips(k)
         ambient = self.ambients[k // STEPS_PER_DAY]
-        # 2. Longitudinal step.
+        # 2. Longitudinal step, with the drag of the physical faults active at k.
+        drag = self.faults.drag(k)
         result = drive.step(
-            self.planner, self.s, self.v, self.mass, ambient.density, p.longitudinal
+            self.planner, self.s, self.v, self.mass, ambient.density, p.longitudinal, drag
         )
+        front_drag, rear_drag = (
+            (None, None) if drag is None else self.faults.axle_drag(result.drag_force)
+        )
+        wheel_drag = None if drag is None else self.faults.wheel_drag(result.drag_force)
         active, v, v_next = result.active, result.speed, result.next_speed
         # 3. Curvature at the end of the step, steering over the step.
         self.tracker.update(result.next_position, active)
@@ -306,7 +324,7 @@ class FleetSimulation:
         steer = steering_state(self.kappa, kappa_next, v, p.steering)
         # 4. Slip and wheel speeds.
         slip_front, slip_rear = axle_slip(
-            result.engine_force, result.brake_force, self.mass, p.wheels
+            result.engine_force, result.brake_force, self.mass, p.wheels, front_drag, rear_drag
         )
         wheels = wheel_speed_readings(
             v, steer.yaw_rate, slip_front, slip_rear, self.radius, p.wheels
@@ -344,6 +362,7 @@ class FleetSimulation:
                 self.capacity,
                 p.discs,
                 p.brakes,
+                wheel_drag,
             ),
             disc,
         )

@@ -70,11 +70,23 @@ def axle_loads(mass: np.ndarray, p: WheelParameters) -> tuple[np.ndarray, np.nda
 
 
 def axle_forces(
-    engine_force: np.ndarray, brake_force: np.ndarray, p: WheelParameters
+    engine_force: np.ndarray,
+    brake_force: np.ndarray,
+    p: WheelParameters,
+    drag_front: np.ndarray | None = None,
+    drag_rear: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """(front, rear) longitudinal tyre forces, N, positive forward; their sum is engine - brake."""
+    """(front, rear) longitudinal tyre forces, N, positive forward; their sum is engine - brake
+    minus a fault's resisting force on each axle (a dragging caliper of a wheel of that axle,
+    spec section 6), which acts backward on its axle; an axle with no drag keeps the exact
+    arithmetic of the fault-free model."""
     front = -p.front_brake_share * brake_force
     rear = engine_force - (1 - p.front_brake_share) * brake_force
+    # x - (+0.0) is x bit for bit (IEEE 754, -0.0 included): no drag keeps the fault-free values.
+    if drag_front is not None:
+        front = front - drag_front
+    if drag_rear is not None:
+        rear = rear - drag_rear
     return front, rear
 
 
@@ -83,10 +95,13 @@ def axle_slip(
     brake_force: np.ndarray,
     mass: np.ndarray,
     p: WheelParameters,
+    drag_front: np.ndarray | None = None,
+    drag_rear: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """(front, rear) longitudinal slip, positive when driving, negative when braking."""
+    """(front, rear) longitudinal slip, positive when driving, negative when braking; a fault's
+    resisting force on an axle (axle_forces) slows both wheels of that axle."""
     front_load, rear_load = axle_loads(mass, p)
-    front_force, rear_force = axle_forces(engine_force, brake_force, p)
+    front_force, rear_force = axle_forces(engine_force, brake_force, p, drag_front, drag_rear)
     return (
         front_force / (p.slip_stiffness * front_load),
         rear_force / (p.slip_stiffness * rear_load),

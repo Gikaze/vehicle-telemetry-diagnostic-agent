@@ -196,3 +196,55 @@ def test_driven_wheel_speeds_respect_the_invariants(
         travelled, read = distance.sum(), increments.sum()
         bias = p.radius_nominal / radius[0]
         assert abs(read - travelled * bias) <= np.max(np.abs(slip_rear)) * travelled * bias + 1e-9
+
+
+@given(
+    engine=st.floats(min_value=-1500.0, max_value=6000.0),
+    brake=st.floats(min_value=0.0, max_value=15000.0),
+    front=st.floats(min_value=0.0, max_value=300.0),
+    rear=st.floats(min_value=0.0, max_value=300.0),
+)
+def test_a_drag_acts_backward_on_its_own_axle(
+    engine: float, brake: float, front: float, rear: float
+) -> None:
+    """A fault's resisting force on an axle (caliper drag, spec section 6) moves that axle's force
+    back by exactly itself: the axle forces then sum to engine - brake - front - rear."""
+    p = params()
+    e, b = np.array([engine]), np.array([brake])
+    free_front, free_rear = axle_forces(e, b, p)
+    dragged_front, dragged_rear = axle_forces(e, b, p, np.array([front]), np.array([rear]))
+    assert dragged_front[0] == pytest.approx(free_front[0] - front, abs=1e-9)
+    assert dragged_rear[0] == pytest.approx(free_rear[0] - rear, abs=1e-9)
+    total = dragged_front[0] + dragged_rear[0]
+    assert total == pytest.approx(engine - brake - front - rear, abs=1e-8)
+
+
+def test_no_drag_and_zero_drag_give_the_fault_free_slip_bit_for_bit() -> None:
+    p = params()
+    engine, brake = np.array([2000.0, -900.0, 0.0]), np.array([0.0, 4000.0, 0.0])
+    mass = np.array([2300.0, 3300.0, 2800.0])
+    free = axle_slip(engine, brake, mass, p)
+    zero = axle_slip(engine, brake, mass, p, np.zeros(3), np.zeros(3))
+    for a, b in zip(free, zero, strict=True):
+        assert a.tobytes() == b.tobytes()
+
+
+def test_a_front_drag_slows_both_front_wheels_by_the_axle_slip() -> None:
+    """The slip is per axle: 114 N on the front axle of a laden van cruising changes the front
+    slip by -F_d / (C * F_z,front), the same for fl and fr (spec section 8)."""
+    p = params()
+    mass, drag = np.array([3300.0]), np.array([40 / 0.35])
+    payload = 3300.0 - p.mass_empty
+    rear_load = GRAVITY * (p.unladen_rear_share * p.mass_empty + p.payload_rear_share * payload)
+    front_load = GRAVITY * 3300.0 - rear_load
+    zero = np.zeros(1)
+    free_front, free_rear = axle_slip(np.array([800.0]), zero, mass, p)
+    front, rear = axle_slip(np.array([800.0]), zero, mass, p, drag, zero)
+    assert front[0] - free_front[0] == pytest.approx(
+        -drag[0] / (p.slip_stiffness * front_load), rel=1e-9
+    )
+    assert rear[0] == free_rear[0]
+    readings = wheel_speed_readings(np.array([25.0]), zero, front, rear, np.array([0.35]), p)
+    free = wheel_speed_readings(np.array([25.0]), zero, free_front, free_rear, np.array([0.35]), p)
+    assert readings[0, 0] / free[0, 0] == pytest.approx(readings[0, 1] / free[0, 1], rel=1e-12)
+    assert abs(readings[0, 0] / free[0, 0] - 1) < 1e-3  # below 0.1 %

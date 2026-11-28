@@ -30,7 +30,8 @@ Braking energy over a step is F_brake times the distance the model moved the van
 distance. On a held step it is exactly 0: static friction does no work, even on the step where a
 stop cancels a commanded pull-away and the model still moves the van up to about 6 mm. Per wheel
 in WHEELS order (fl, fr, rl, rr): front_brake_share / 2 to each front disc,
-(1 - front_brake_share) / 2 to each rear disc, of which brake_energy_to_disc heats the disc.
+(1 - front_brake_share) / 2 to each rear disc, of which brake_energy_to_disc heats the disc. A
+dragging caliper (spec section 6) adds its own work, F_d times the step distance, to its disc.
 """
 
 from dataclasses import dataclass
@@ -101,13 +102,28 @@ def brake_pedal_pressed(pressure: np.ndarray, p: BrakeParameters) -> np.ndarray:
 
 
 def disc_heating_power(
-    brake_force: np.ndarray, step_distance: np.ndarray, held: np.ndarray, p: BrakeParameters
+    brake_force: np.ndarray,
+    step_distance: np.ndarray,
+    held: np.ndarray,
+    p: BrakeParameters,
+    drag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Power heating each disc over the step, W, shape (n, 4) in WHEELS order: the energy
     brake_energy_to_disc * F_brake * step distance, spread over DT; exactly 0 on a held step,
     where the brakes hold the van by static friction and do no work, even when the model moved
-    the van (a stop that cancels a commanded pull-away, spec section 8)."""
+    the van (a stop that cancels a commanded pull-away, spec section 8).
+
+    `drag`, (n, 4) N in WHEELS order, is a fault's resisting force at each wheel (a dragging
+    caliper, spec section 6): its work over the step distance heats that wheel's disc with the
+    same brake_energy_to_disc, also 0 on a held step. A disc with no drag keeps the exact
+    arithmetic of the fault-free model."""
     _check_brake_force(brake_force)
     power = np.where(held, 0.0, brake_force * step_distance / PHYSICS_DT * p.energy_to_disc)
     front, rear = p.front_share / 2, (1 - p.front_share) / 2
-    return power[..., None] * np.array([front, front, rear, rear])
+    shared = power[..., None] * np.array([front, front, rear, rear])
+    if drag is None:
+        return shared
+    if not np.all(drag >= 0):  # also rejects NaN
+        raise ValueError("a fault's resisting force must be non-negative and not NaN")
+    work = drag * step_distance[..., None] / PHYSICS_DT * p.energy_to_disc
+    return np.where(drag > 0, shared + np.where(held[..., None], 0.0, work), shared)

@@ -262,6 +262,19 @@ expected_signature: >-
 **Activation.** A fault is active from the first fleet step at or after `start` up to the step before `end`.
 A vehicle parked at `start` gets it from its next trip. Faults change no plan, route or schedule.
 
+**Caliper drag** (`caliper_drag`, `batch_defect`; `simulator/src/simulator/faults.py`). Params: `wheel` and
+`drag_torque`. While the wheel turns over a step (not on a step held at a stop or at rest at both ends), the
+drag is a resisting force `F_d = drag_torque / r`, with `r` the vehicle's drawn tyre radius. It enters the
+longitudinal force balance of its axle, so through the existing laws the traction rises and the friction brake
+force falls by `F_d`. It also adds `brake_energy_to_disc · F_d · step distance / DT` to that disc's heating power.
+The planner sets the acceleration, so the speed profile is unchanged except where the engine power limit binds:
+`F_d` counts against the power cap like the other resistances, and the van accelerates
+`F_d / m` (0.035 to 0.05 m/s² for 40 N·m) less on those steps only, so the traction power never exceeds
+`engine_power_max`. The cap binds in normal driving: a laden van pulling away at 1.2 m/s² needs 91.9 kW at
+20 m/s and 119.3 kW at 25 m/s, against 100 kW (`tests/unit/simulator/test_drive.py`). With the committed 40 N·m on the nominal 0.35 m tyre, `F_d` = 114 N, about 1.5 kW into the
+disc at 15 m/s, for a steady rise of 77 K above the other front disc (`tests/unit/simulator/test_thermal.py`).
+The rise grows with speed: 88 K at the 90 km/h cruise of the rural segments.
+
 **Targets and seeds.** For `batch_defect`, each vehicle takes one uniform draw in [0, 1) from its `SCENARIO`
 stream, indexed by the BLAKE2b key of the scenario name. The draw depends only on the root seed, the vehicle ID
 and the scenario name, so adding or removing another scenario or vehicle never changes it. A vehicle of the
@@ -436,6 +449,14 @@ Confirmation thresholds are simulator parameters, not values taken from any real
   bounds hold once the true rear rise exceeds 20 K, so the check evaluates the ratio only once the measured rise
   minus d does, above 21.25 K, where the widened bounds are [1.53, 2.01]; they narrow as the rise grows. The M3
   rules will derive their own.
+- Caliper drag (section 6) is a constant resisting force on one wheel while it turns. Not modelled:
+  - the pull to one side, since the single-track model is kinematic;
+  - a fault code, since the brake ECU has no monitor for drag;
+  - an estimate that stays blind to the drag: `brake_disc_temp_est_*` follows the model's disc temperature,
+    whereas a real estimator computed from braking energy would not see the drag.
+
+  The slip is computed per axle, so the drag slows both front wheel readings by the same axle slip, about
+  0.04 % for 40 N·m on a laden van, below the sensor noise.
 - `eps_temperature` reads the day's ambient (no EPS thermal model in v1.0); `eps_derating_active`,
   `brake_pad_wear_warning` and `brake_fluid_level_warning` are false and `sas_calibrated` true
   unless a scenario sets them.

@@ -21,6 +21,11 @@ no effect on the wheel speed readings, which are exactly 0 at rest.
 A slot with no trip in progress (not started yet, or ended) is held: its speed stays 0, its
 position stays where it is (0, or where its trip ended), and its acceleration, reference speed,
 grade and forces are 0; no output of the step is NaN.
+
+A fault's resisting force (`drag`, N per slot: a dragging caliper, spec section 6) acts while the
+wheel turns over the step: it enters the power limit and the force split (model/longitudinal.py),
+and is 0 on a step held by the planner or at rest at both ends, where the forces above replace
+the split. Step.drag_force records the drag that acted, for the axle slip and the disc heating.
 """
 
 from dataclasses import dataclass
@@ -75,6 +80,7 @@ class Step:
     at_delivery: np.ndarray  # bool, held at a delivery stop during the step
     next_position: np.ndarray  # m
     next_speed: np.ndarray  # m/s
+    drag_force: np.ndarray  # N, a fault's resisting force that acted over the step (else 0)
 
 
 def step(
@@ -84,16 +90,19 @@ def step(
     mass: np.ndarray,
     density: float,
     longitudinal: LongitudinalParameters,
+    drag: np.ndarray | None = None,
 ) -> Step:
-    """Advance every slot by one step; the caller keeps (next_position, next_speed)."""
+    """Advance every slot by one step; the caller keeps (next_position, next_speed). `drag` is
+    each slot's fault resisting force, N (None: no fault in the fleet)."""
     active = ~planner.ended
     v_ref, command = planner.command(s, v)
     grade = planner.grade.copy()
-    lowest, highest = acceleration_limits(v, grade, mass, density, longitudinal)
-    accel = np.clip(command, lowest, highest)
     held = planner.stopped | planner.ended
+    turning = None if drag is None else np.where(held, 0.0, drag)
+    lowest, highest = acceleration_limits(v, grade, mass, density, longitudinal, turning)
+    accel = np.clip(command, lowest, highest)
     accel = np.where(held, 0.0, accel)
-    forces = split_forces(accel, v, grade, mass, density, longitudinal)
+    forces = split_forces(accel, v, grade, mass, density, longitudinal, turning)
     v_next = np.maximum(v + accel * PHYSICS_DT, 0.0)
     s_next = s + (v + v_next) / 2 * PHYSICS_DT
     stopped_now = planner.stopped.copy()
@@ -106,6 +115,7 @@ def step(
     at_rest = active & held_steps(v, v_next)
     engine_force = np.where(held | at_rest, 0.0, forces.engine)
     brake_force = np.where(at_rest, hold_force(mass, grade), np.where(held, 0.0, forces.brake))
+    acted = np.zeros_like(v) if turning is None else np.where(at_rest, 0.0, turning)
     return Step(
         active=active,
         time=time_now,
@@ -120,6 +130,7 @@ def step(
         at_delivery=delivery_now,
         next_position=s_next,
         next_speed=v_next,
+        drag_force=acted,
     )
 
 
