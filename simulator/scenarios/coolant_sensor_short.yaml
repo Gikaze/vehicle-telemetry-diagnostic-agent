@@ -1,0 +1,21 @@
+# Fault scenario (docs/simulator-spec.md, section 6): the coolant temperature sensor circuit shorted
+# to ground. An NTC sensor at low voltage reads as very hot, so the reading sticks high.
+name: coolant_sensor_short
+level: sensor
+targets:
+  vehicles:
+    - VAN-017
+start:
+  day: 0
+  time: "09:30"
+params:
+  stuck_value:
+    value: 140
+    unit: degC
+    rationale: >-
+      Reading of the shorted circuit, emitted exactly (no noise). Above any reading of the model
+      (regulated band up to 94 degC, coolant_band_max 95 degC), inside the catalogue range of
+      coolant_temp (-40 to 215 degC) and on its 1 degC grid, and distinct from saturation at 215.
+expected_signature: >-
+  coolant_temp jumps to 140 degC faster than physically possible and stays there; DTC P0117
+  (circuit low) is set.

@@ -11,6 +11,10 @@ seed, the vehicle, d and k, so the number of draws one trip consumes never shift
 Indexed streams use their own namespaces and state the number of indices: SeedSequence pads
 entropy shorter than its pool with zeros ([1, 2, 3] and [1, 2, 3, 0] give the same stream), so
 appending indices to the unindexed form could reproduce an existing stream.
+
+An index can also be a name's key (name_key, the same BLAKE2b digest as vehicle_key): the
+SCENARIO stream of a vehicle is indexed by the key of the scenario name (scenarios.py), so each
+scenario's draw is independent of every other scenario.
 """
 
 import hashlib
@@ -36,10 +40,15 @@ class Stream(IntEnum):
     AMBIENT = 7
 
 
-def vehicle_key(vehicle_id: str) -> int:
-    """Stable 64-bit key of a vehicle ID (BLAKE2b, 8-byte digest)."""
-    digest = hashlib.blake2b(vehicle_id.encode("utf-8"), digest_size=8).digest()
+def name_key(text: str) -> int:
+    """Stable 64-bit key of a name (BLAKE2b, 8-byte digest of its UTF-8 bytes)."""
+    digest = hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "big")
+
+
+def vehicle_key(vehicle_id: str) -> int:
+    """Stable 64-bit key of a vehicle ID (name_key)."""
+    return name_key(vehicle_id)
 
 
 def _check_seed(root_seed: int) -> None:

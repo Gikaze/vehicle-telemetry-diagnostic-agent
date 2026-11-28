@@ -8,12 +8,17 @@ import sys
 import numpy as np
 import pytest
 
-from simulator.rng import Stream, fleet_generator, vehicle_generator, vehicle_key
+from simulator.rng import Stream, fleet_generator, name_key, vehicle_generator, vehicle_key
 
 
 def test_vehicle_key_is_a_blake2b_digest() -> None:
     digest = hashlib.blake2b(b"VAN-042", digest_size=8).digest()
     assert vehicle_key("VAN-042") == int.from_bytes(digest, "big")
+
+
+def test_name_key_is_a_blake2b_digest() -> None:
+    digest = hashlib.blake2b(b"batch_defect", digest_size=8).digest()
+    assert name_key("batch_defect") == int.from_bytes(digest, "big")
 
 
 def test_vehicle_key_does_not_depend_on_the_python_hash_seed() -> None:

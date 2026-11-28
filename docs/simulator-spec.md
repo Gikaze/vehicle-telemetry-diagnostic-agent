@@ -216,15 +216,62 @@ Faults act at one of two levels, and the scenario file says which:
 - **sensor:** the measured value is replaced (stuck, offset, short) and a DTC is set, while the true physical
   state continues unchanged.
 
+A scenario is one file, `simulator/scenarios/<name>.yaml` (`simulator/src/simulator/scenarios.py`), loaded like
+the configuration files: a declared structure per scenario, unknown keys refused, and every parameter as
+`{value, unit, rationale}`. Its fields:
+
+- `name`, equal to the file stem; it selects the effect (the three scenarios above);
+- `level`, `physical` or `sensor`, which must match the effect;
+- `targets`: `{vehicles: [...]}`, or for `batch_defect` `{batch, probability, other_batches_probability}`;
+- `start` as `{day, time: "HH:MM"}`, simulated UTC with day 0 the start date (section 5), and an optional `end`
+  of the same form, after `start` (absent: until the end of the run);
+- `params`, and `expected_signature`, text for documentation only: the rules the scenario tests check live in
+  the tests.
+
+The committed `caliper_drag.yaml`:
+
 ```yaml
-# simulator/scenarios/caliper_drag.yaml
+# Fault scenario (docs/simulator-spec.md, section 6): a dragging brake caliper on one wheel.
 name: caliper_drag
 level: physical
-targets: { vehicles: [VAN-042] }        # or { batch: 2025-T3, probability: 0.6 }
-start: "08:00"
-params: { wheel: fl, drag_torque_nm: 40 }
-expected_signature: brake_disc_temp_est_fl rises above the other wheels at each braking
+targets:
+  vehicles:
+    - VAN-042
+start:
+  day: 0
+  time: "08:00"
+params:
+  wheel: fl
+  drag_torque:
+    value: 40
+    unit: Nm
+    rationale: >-
+      Residual torque of a caliper whose piston or slide pins stick, leaving the pads in light
+      contact with the disc. An order of magnitude chosen so the signature is clear while the van
+      still drives normally, not a measured value: on the 0.35 m tyre it is a resisting force of
+      114 N, about 14 % of the laden cruise resistance at 90 km/h (aerodynamic drag about 510 N
+      plus rolling resistance about 320 N), or 0.035 to 0.05 m/s2 of deceleration (laden to empty).
+expected_signature: >-
+  brake_disc_temp_est_fl rises above brake_disc_temp_est_fr whenever the van moves, and cools less
+  while it drives; the other wheels are unaffected.
 ```
+
+`batch_defect.yaml` has the same `params` and targets a production batch, with `probability` (0.6) and
+`other_batches_probability` (0.04) as parameters under `targets`.
+
+**Activation.** A fault is active from the first fleet step at or after `start` up to the step before `end`.
+A vehicle parked at `start` gets it from its next trip. Faults change no plan, route or schedule.
+
+**Targets and seeds.** For `batch_defect`, each vehicle takes one uniform draw in [0, 1) from its `SCENARIO`
+stream, indexed by the BLAKE2b key of the scenario name. The draw depends only on the root seed, the vehicle ID
+and the scenario name, so adding or removing another scenario or vehicle never changes it. A vehicle of the
+target batch is affected when its draw is below `probability`, any other vehicle when it is below
+`other_batches_probability`; the affected vehicles are a function of the seed only. Selected scenarios act on
+disjoint vehicles: a target vehicle or batch outside the fleet, a scenario selected twice, or a vehicle that
+two scenarios act on (checked after the batch draws) is refused. A combination accepted with
+one seed can therefore be refused with another; the error names the vehicle and the two scenarios. With seed 42
+the three committed scenarios act on disjoint vehicles over the 100-vehicle fleet
+(`tests/unit/simulator/test_scenarios.py`).
 
 Parameters of each scenario are tuned so its signature appears within the scenario window; the scenario
 test checks it does.

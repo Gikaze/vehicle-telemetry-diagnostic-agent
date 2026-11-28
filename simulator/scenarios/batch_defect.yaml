@@ -1,0 +1,30 @@
+# Fault scenario (docs/simulator-spec.md, section 6): caliper_drag on vehicles drawn per production
+# batch. Each vehicle's draw depends only on the root seed, its ID and this scenario's name.
+name: batch_defect
+level: physical
+targets:
+  batch: 2025-T3
+  probability:
+    value: 0.6
+    unit: "-"
+    rationale: >-
+      Probability that a van of the target batch has the dragging caliper (a faulty part lot): most
+      of the batch is affected, so its per-vehicle rate stands out in the fleet view (FR-15).
+  other_batches_probability:
+    value: 0.04
+    unit: "-"
+    rationale: >-
+      Probability for a van of any other batch: the base rate of the same fault, against which the
+      target batch is compared (the FR-15 base-rate question).
+start:
+  day: 0
+  time: "00:00"
+params:
+  wheel: fl
+  drag_torque:
+    value: 40
+    unit: Nm
+    rationale: Same caliper drag as caliper_drag.yaml (see its rationale).
+expected_signature: >-
+  On each affected van, the caliper_drag signature (brake_disc_temp_est_fl above
+  brake_disc_temp_est_fr); far more affected vans in batch 2025-T3 than in the other batches.
