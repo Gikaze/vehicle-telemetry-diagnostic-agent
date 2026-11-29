@@ -61,8 +61,8 @@ class TransportRates:
 
 
 def ends_trip(record: Record) -> bool:
-    """The periodic record of a trip's last window; an event never ends a trip (it comes before
-    the periodic record of its window)."""
+    """The periodic record of a trip's last window; an event, a DTC event included, never ends a
+    trip (it comes before the periodic record of its window)."""
     return isinstance(record, PeriodicRecord) and record.last_of_trip
 
 

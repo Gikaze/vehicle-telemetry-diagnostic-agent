@@ -1,5 +1,6 @@
 """FR-01, NFR-15: the fleet runs for 24 simulated hours (or day 0 up to a cut), and every message
-is valid against the committed schema and free of anomalies.
+is valid against the committed schema and free of anomalies. Without a fault scenario, every
+message is periodic and its `dtcs` is empty.
 
 The run goes through the production stream drivers (stream.stepped_messages, then the
 serialiser's JSON bytes), and each payload is parsed back as a consumer would. Every delivered
@@ -113,6 +114,12 @@ def test_the_fleet_run_is_valid_and_free_of_anomalies() -> None:
             error = best_match(validator.iter_errors(doc))  # the error inside oneOf at fault
             if error is not None:
                 pytest.fail(f"{where} is invalid at {error.json_path}: {error.message[:200]}")
+            # Without a fault scenario: no event (spec section 8) and no fault code.
+            if doc["message_type"] != "periodic" or doc["dtcs"] != []:
+                detail = doc.get("trigger", doc.get("dtcs"))
+                pytest.fail(
+                    f"{where}: fault data in a normal run ({doc['message_type']}): {detail}"
+                )
             validated += 1
             delivered += 1
             digest.update(payload.data + b"\n")

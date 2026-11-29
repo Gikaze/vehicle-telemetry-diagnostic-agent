@@ -36,7 +36,10 @@ Consecutive means 10 s apart in window_start, both full (window_s 10): a lost me
 (the last window of a trip is shorter, or a new trip starts later) or a delivery out of order
 restarts the windowed state. A message whose seq is not above the vehicle's highest seq so far
 (a duplicate, or one delivered late) gets the per-message rules only. Event messages carry no
-statistic and are skipped.
+statistic and are skipped, DTC events included.
+
+Fault codes: no rule reads them in v1.0. A periodic message's `dtcs` is accepted and not read;
+the FR-06 rules (M3) will judge the codes.
 """
 
 import datetime

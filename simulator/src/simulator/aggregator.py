@@ -30,8 +30,14 @@ Event records (spec section 5): a rising edge of a boolean signal marked `event`
 (the same edges `count` counts, so never on a trip's first sample) gives an EventRecord at the
 step where the edge is seen, at once, without waiting for the window to close.
 
-Records of one step come in slot order; for each slot, its event records (in catalogue order) come
-before the periodic record of a window that closes at that step, which contains the edge.
+Fault codes (spec sections 5 and 6): a periodic record carries `dtcs`, the status of every code
+present (failed at least once) after the window's last step, in catalogue order. A step where one
+of the four status bits of a code changes (FleetSample.dtc_changed, computed by the fleet loop)
+gives a DtcEventRecord with the code's status after that step.
+
+Records of one step come in slot order; for each slot, its boolean-edge event records (in
+catalogue order), then its DTC event records (in catalogue order), then the periodic record of a
+window that closes at that step, which contains the edge and the status.
 """
 
 from dataclasses import dataclass
@@ -40,6 +46,7 @@ import numpy as np
 
 from simulator.catalogue import Catalogue, from_raw
 from simulator.constants import AGGREGATION_WINDOW, PHYSICS_DT
+from simulator.diagnostics import DtcStatus
 from simulator.fleet_state import FleetSample
 
 STEPS_PER_SECOND = round(1 / PHYSICS_DT)
@@ -52,6 +59,24 @@ BooleanStats = tuple[bool, int]  # last, count
 
 
 @dataclass(frozen=True)
+class DtcEntry:
+    """The status of one code of one vehicle after a step (spec section 6, FR-18)."""
+
+    code: str
+    ecu: str
+    test_failed: bool
+    pending: bool
+    confirmed: bool
+    warning_indicator: bool
+    failed_cycles: int
+    first_failed_step: int  # fleet step of the first failed report
+
+    def __post_init__(self) -> None:
+        if self.first_failed_step < 0:
+            raise ValueError(f"{self.code}: a reported code has failed at least once")
+
+
+@dataclass(frozen=True)
 class PeriodicRecord:
     """One vehicle over one window, values in catalogue units; no sequence number yet."""
 
@@ -61,6 +86,7 @@ class PeriodicRecord:
     last_of_trip: bool
     numeric: tuple[NumericStats, ...]  # numeric signals in catalogue order
     boolean: tuple[BooleanStats, ...]  # boolean signals in catalogue order
+    dtcs: tuple[DtcEntry, ...]  # codes present after the window's last step, catalogue order
 
     @property
     def window_s(self) -> float:
@@ -84,7 +110,22 @@ class EventRecord:
         return 1 / STEPS_PER_SECOND
 
 
-Record = PeriodicRecord | EventRecord
+@dataclass(frozen=True)
+class DtcEventRecord:
+    """A change of one of the four status bits of a code, seen at fleet step `step`; `entry` is
+    the code's status after that step; no sequence number yet."""
+
+    vehicle_id: str
+    step: int
+    entry: DtcEntry
+
+    @property
+    def window_s(self) -> float:
+        """The physics step the sample describes (spec section 4), s."""
+        return 1 / STEPS_PER_SECOND
+
+
+Record = PeriodicRecord | EventRecord | DtcEventRecord
 
 
 class Aggregator:
@@ -96,6 +137,7 @@ class Aggregator:
         self.boolean = tuple(s for s in catalogue.signals if not s.is_number)
         self.event_columns = np.array([s.event for s in self.boolean], dtype=bool)
         self.event_names = tuple(s.name for s in self.boolean if s.event)
+        self.codes = catalogue.diagnostics
         self.invalid = np.array([s.invalid for s in self.numeric], dtype=float)
         self.offset = np.array([s.offset for s in self.numeric], dtype=float)
         self.resolution = np.array([s.resolution for s in self.numeric], dtype=float)
@@ -114,6 +156,8 @@ class Aggregator:
     def feed(self, sample: FleetSample) -> list[Record]:
         """Add the active slots' samples of one step; the event records of this step and the
         periodic records of the windows it closes."""
+        # The fault manager reports only on slots with a trip in progress.
+        assert not sample.dtc_changed[~sample.active].any(), "a status change on a parked slot"
         slots = np.flatnonzero(sample.active)
         if slots.size == 0:
             return []
@@ -138,15 +182,19 @@ class Aggregator:
         ended = sample.ended[slots]
         closes = (self.count[slots] == WINDOW_STEPS) | ended
         events = rising[:, self.event_columns]
+        changed = sample.dtc_changed[slots]
         records: list[Record] = []
-        for r in np.flatnonzero(closes | events.any(axis=1)):
+        for r in np.flatnonzero(closes | events.any(axis=1) | changed.any(axis=1)):
             i = int(slots[r])
             for j in np.flatnonzero(events[r]):
                 records.append(
                     EventRecord(self.vehicle_ids[i], sample.step, self.event_names[j], True)
                 )
+            for c in np.flatnonzero(changed[r]):
+                entry = self._entry(sample.dtc, i, int(c))
+                records.append(DtcEventRecord(self.vehicle_ids[i], sample.step, entry))
             if closes[r]:
-                records.append(self._record(i, bool(ended[r])))
+                records.append(self._record(i, bool(ended[r]), sample.dtc))
         self.count[slots[closes]] = 0
         self.in_trip[slots[ended]] = False
         return records
@@ -157,7 +205,22 @@ class Aggregator:
         half to even, over the whole matrix."""
         return np.round((values - self.offset) / self.resolution)
 
-    def _record(self, i: int, last_of_trip: bool) -> PeriodicRecord:
+    def _entry(self, status: DtcStatus, i: int, c: int) -> DtcEntry:
+        dtc = self.codes[c]
+        return DtcEntry(
+            code=dtc.code,
+            ecu=dtc.ecu,
+            test_failed=bool(status.test_failed[i, c]),
+            pending=bool(status.pending[i, c]),
+            confirmed=bool(status.confirmed[i, c]),
+            warning_indicator=bool(status.warning_indicator[i, c]),
+            failed_cycles=int(status.failed_cycles[i, c]),
+            first_failed_step=int(status.first_failed[i, c]),
+        )
+
+    def _record(self, i: int, last_of_trip: bool, status: DtcStatus) -> PeriodicRecord:
+        """The closing window of slot `i`; `status` is the fault manager's status after the
+        window's last step."""
         valid = self.valid[i]
         some = valid > 0
         mean_raw = np.rint(self.sum[i] / np.where(some, valid, 1))
@@ -180,4 +243,7 @@ class Aggregator:
             last_of_trip=last_of_trip,
             numeric=tuple(numeric),
             boolean=boolean,
+            dtcs=tuple(
+                self._entry(status, i, c) for c in np.flatnonzero(status.present[i]).tolist()
+            ),
         )

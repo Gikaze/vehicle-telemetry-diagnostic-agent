@@ -142,6 +142,19 @@ a trip's first sample never sends one. Within a step, a vehicle's events come be
 window that closes at that step, which counts the same edges. No event is sent in a normal v1.0 stream (section
 8: ABS, TCS and ESC never intervene); DTC events come with the fault overlay (section 6).
 
+**Fault codes.** Every periodic message carries `dtcs` after `signals`, always present: the codes that failed at
+least once in the run, with their status after the window's last step, in catalogue order; an empty list
+without codes. An entry holds `code`, `ecu`, `test_failed`, `pending`, `confirmed`, `warning_indicator`,
+`failed_cycles` and `first_failed`, the time of the first failed report (same time stamp form as
+`window_start`). At a step where one of the four status bits of a code changes (not `failed_cycles` alone), a
+**DTC event** is sent with `trigger: {signal: "dtcs", dtc: <entry>}`, the code's status after that step, and the
+same `window_start` and `window_s` rules as the other events. Within a step, a vehicle's boolean-edge events
+come first, then its DTC events in catalogue order, then the periodic message of a window that closes at that
+step. A normal v1.0 stream (no fault scenario) sends no DTC event, and every `dtcs` is empty. The schema
+(`simulator/schema/telemetry.schema.json`) defines one entry per code of the catalogue's `diagnostics` section;
+uniqueness and order of the codes are guaranteed by the simulator, not by the schema. `schema_version` stays 1:
+no version of the format has been released yet.
+
 **Message envelope.** Every message carries `message_type` (`periodic` or `event`), `schema_version`,
 `vehicle_id`, `seq` (monotonic sequence counter), `window_start` and `window_s`, similar in spirit to end-to-end
 protection counters on vehicle networks. For an event, `window_start` is the time of the sample where the edge
@@ -151,7 +164,8 @@ is seen and `window_s` is 0.1, the physics step that sample describes (section 4
 `simulator/config/stream.yaml`; a step becomes a time stamp in whole milliseconds (`step × 100`), ISO 8601
 UTC such as `2026-01-05T06:00:37.000Z`, never through float seconds (`simulator/src/simulator/clock.py`). A
 message is one compact JSON object (`simulator/src/simulator/serialise.py`): envelope keys in the order above,
-then `signals` (in catalogue order; `mean`, `min`, `max`, `last` or `last`, `count`) or `trigger`; numbers as
+then `signals` (in catalogue order; `mean`, `min`, `max`, `last` or `last`, `count`) and `dtcs` (entry keys in
+the order above), or `trigger`; numbers as
 the shortest decimal that reads back to the same float, `window_s` from the whole number of steps (0.3, not
 0.30000000000000004); no NaN. The same seed gives the same bytes on the same machine and numpy build; the
 partition key of a message is its vehicle ID.
@@ -179,7 +193,8 @@ does not keep order, and a retried record lands after records sent later: a cons
 messages by `seq`.
 
 **Message identity.** `seq` restarts at 0 on every run. Within a run, a message is identified by `vehicle_id`,
-`message_type` and `window_start`, and an event also by `trigger.signal` (several events can share a step).
+`message_type` and `window_start`, and an event also by `trigger.signal`, a DTC event also by `trigger.dtc.code`
+(several events can share a step).
 Nothing in the envelope tells two runs apart: two runs over the same start date, whatever their seeds, produce
 the same identities. How the M2 pipeline keeps runs apart for idempotent ingestion is left to M2. `seq` orders a
 vehicle's messages and shows gaps within a run.

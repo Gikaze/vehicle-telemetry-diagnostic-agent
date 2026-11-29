@@ -36,7 +36,8 @@ def samples(
 
 def records(sim: FleetSimulation, days: int, until_step: int | None = None) -> Iterator[Record]:
     """The periodic and event records of `days` days of `sim`, by step, then slot; for each slot,
-    its events before the periodic record of a window closing at that step."""
+    its boolean-edge events, then its DTC events, then the periodic record of a window closing at
+    that step."""
     aggregator = Aggregator(sim.catalogue, sim.vehicle_ids)
     for sample in samples(sim, days, until_step):
         yield from aggregator.feed(sample)
