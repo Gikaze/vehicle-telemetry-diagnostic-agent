@@ -522,3 +522,18 @@ signals:
     offset: -40
     invalid: 87.5
     dynamic: false
+
+# Diagnostic trouble codes the simulator can set (spec section 6, FR-18), in the order they are
+# reported in the dtcs list of a message. Fields of each code:
+#   code               the code as sent: standard OBD-II P-codes for the powertrain; chassis codes
+#                      would be fictional Nordwind codes (none in v1.0)
+#   ecu                the ECU that stores it (one of `ecus`)
+#   description        its meaning in plain words (our wording, not quoted from a standard)
+#   warning_indicator  true if confirmedDTC requests the warning lamp (warningIndicatorRequested)
+# The status bits, the debounce and the confirmation threshold are the simulator's fault manager
+# (simulator/config/diagnostics.yaml), not catalogue fields.
+diagnostics:
+  - code: P0117
+    ecu: ecm
+    description: Engine coolant temperature sensor circuit low
+    warning_indicator: true

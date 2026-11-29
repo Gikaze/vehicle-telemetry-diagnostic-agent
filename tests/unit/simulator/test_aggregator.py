@@ -6,6 +6,7 @@ fractions, rising edges by walking each trip. Hand-made samples cover what a v1.
 show on demand (an edge on a window's first sample, invalid samples, ties in the mean).
 """
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from fractions import Fraction
@@ -16,9 +17,10 @@ import pytest
 from driven import short_plans
 
 from simulator import stream
-from simulator.aggregator import Aggregator, EventRecord, PeriodicRecord
-from simulator.catalogue import Signal, catalogue, to_raw
+from simulator.aggregator import Aggregator, DtcEntry, DtcEventRecord, EventRecord, PeriodicRecord
+from simulator.catalogue import Catalogue, Dtc, Signal, catalogue, to_raw
 from simulator.constants import AGGREGATION_WINDOW, PHYSICS_DT
+from simulator.diagnostics import NOT_FAILED, DtcStatus, FaultManager
 from simulator.fleet import load_fleet
 from simulator.fleet_state import FleetSample, FleetSimulation
 
@@ -161,6 +163,10 @@ def test_a_normal_run_sends_no_event(run: Run) -> None:
     assert run.records and all(isinstance(r, PeriodicRecord) for r in run.records)
 
 
+def test_a_run_without_faults_reports_no_code(run: Run) -> None:
+    assert all(r.dtcs == () for r in run.records)
+
+
 def test_records_come_by_closing_step_then_slot(run: Run) -> None:
     keys = [(r.start_step + r.steps - 1, run.vehicle_ids.index(r.vehicle_id)) for r in run.records]
     assert keys == sorted(keys) and len(set(keys)) == len(keys)
@@ -251,8 +257,13 @@ def make_sample(
     values: dict[str, list],
     active: list[bool],
     ended: list[bool] | None = None,
+    dtc: DtcStatus | None = None,
+    changed: np.ndarray | None = None,
 ) -> FleetSample:
+    """`dtc` and `changed` default to no code ever failed and no change, for the catalogue's
+    codes."""
     n = len(active)
+    codes = len(catalogue().diagnostics)
     measured: dict[str, np.ndarray] = {}
     for signal in catalogue().signals:
         if signal.name in values:
@@ -271,6 +282,8 @@ def make_sample(
         vehicle_ids=tuple(f"VAN-{i + 1:03d}" for i in range(n)),
         true=None,  # type: ignore[arg-type]  # the aggregator never reads true states
         measured=measured,
+        dtc=dtc if dtc is not None else FaultManager(n, catalogue().diagnostics, 2).status(),
+        dtc_changed=changed if changed is not None else np.zeros((n, codes), dtype=bool),
     )
 
 
@@ -348,7 +361,7 @@ def test_window_s_is_exact_for_a_short_window() -> None:
     # Every length is its decimal, whatever the float product would give (3 * 0.1 prints
     # 0.30000000000000004).
     for steps in range(1, 101):
-        window = PeriodicRecord("VAN-001", 0, steps, True, (), ())
+        window = PeriodicRecord("VAN-001", 0, steps, True, (), (), ())
         assert repr(window.window_s) == f"{steps // 10}.{steps % 10}", steps
 
 
@@ -439,3 +452,141 @@ def test_events_and_records_of_one_step_come_slot_by_slot() -> None:
         ("EventRecord", "VAN-002"),
         ("PeriodicRecord", "VAN-002"),
     ]
+
+
+# Fault codes (spec sections 5 and 6): the fault manager's status, written here by hand per step,
+# into the periodic records' dtcs and into DTC event records where FleetSample.dtc_changed says.
+
+P0118 = Dtc("P0118", "ecm", "Engine coolant temperature sensor circuit high", True)
+# (test_failed, pending, confirmed, warning_indicator, failed_cycles, first_failed step)
+Status = tuple[bool, bool, bool, bool, int, int]
+NEVER_FAILED: Status = (False, False, False, False, 0, NOT_FAILED)
+
+
+def two_codes() -> Catalogue:
+    """The catalogue with a second code after P0117, for the order of codes only."""
+    return dataclasses.replace(catalogue(), diagnostics=(*catalogue().diagnostics, P0118))
+
+
+def status(*codes: Status) -> DtcStatus:
+    """One slot's status, one tuple per code in catalogue order."""
+    columns = list(zip(*codes, strict=True))
+
+    def row(i: int, dtype: type) -> np.ndarray:
+        return np.array([columns[i]], dtype=dtype)
+
+    first_failed = row(5, np.int64)
+    return DtcStatus(
+        test_failed=row(0, bool),
+        pending=row(1, bool),
+        confirmed=row(2, bool),
+        warning_indicator=row(3, bool),
+        failed_cycles=row(4, np.int64),
+        first_failed=first_failed,
+        present=first_failed != NOT_FAILED,
+    )
+
+
+def feed_codes(
+    catalogue_: Catalogue,
+    steps: list[tuple[Status, ...]],
+    changed: list[list[bool]],
+    series: dict[str, list] | None = None,
+) -> list:
+    """One slot over one trip of len(steps) samples: at step k the fault manager's status is
+    steps[k] and the changed codes changed[k]. Every record, in order."""
+    aggregator = Aggregator(catalogue_, ("VAN-001",))
+    records = []
+    for k, codes in enumerate(steps):
+        values = {name: [v[k]] for name, v in (series or {}).items()}
+        sample = make_sample(
+            k, values, [True], [k == len(steps) - 1], status(*codes), np.array([changed[k]])
+        )
+        records += aggregator.feed(sample)
+    return records
+
+
+def test_dtcs_is_the_status_after_the_window_s_last_step() -> None:
+    """P0117 fails at step 0 (pending, one failed cycle), then is confirmed with the warning at
+    step 50; the window closes at step 99 and carries the status of step 99."""
+    pending: Status = (True, True, False, False, 1, 0)
+    confirmed: Status = (True, True, True, True, 2, 0)
+    steps = [(pending,)] * 50 + [(confirmed,)] * 50
+    changed = [[k in (0, 50)] for k in range(100)]
+    records = feed_codes(catalogue(), steps, changed)
+    (periodic,) = [r for r in records if isinstance(r, PeriodicRecord)]
+    assert periodic.steps == 100
+    assert periodic.dtcs == (DtcEntry("P0117", "ecm", True, True, True, True, 2, 0),)
+
+
+def test_a_dtc_event_at_each_step_whose_status_bits_change() -> None:
+    pending: Status = (True, True, False, False, 1, 0)
+    passed: Status = (False, True, False, False, 1, 0)
+    steps = [(pending,), (pending,), (passed,), (passed,)]
+    records = feed_codes(catalogue(), steps, [[True], [False], [True], [False]])
+    assert [(r.step, r.entry) for r in records if isinstance(r, DtcEventRecord)] == [
+        (0, DtcEntry("P0117", "ecm", True, True, False, False, 1, 0)),
+        (2, DtcEntry("P0117", "ecm", False, True, False, False, 1, 0)),
+    ]
+    assert all(r.vehicle_id == "VAN-001" and repr(r.window_s) == "0.1" for r in records[:2])
+
+
+def test_no_dtc_event_on_a_failed_cycles_change_alone() -> None:
+    """failed_cycles goes from 1 to 2 at step 1 with the same four bits: dtc_changed is false,
+    so no event is sent; the periodic record still carries the new count."""
+    once: Status = (True, True, False, False, 1, 0)
+    twice: Status = (True, True, False, False, 2, 0)
+    records = feed_codes(catalogue(), [(once,), (twice,), (twice,)], [[True], [False], [False]])
+    assert [r.step for r in records if isinstance(r, DtcEventRecord)] == [0]
+    assert records[-1].dtcs == (DtcEntry("P0117", "ecm", True, True, False, False, 2, 0),)
+
+
+def test_only_codes_that_failed_are_reported() -> None:
+    """P0117 never failed, P0118 failed at step 0: dtcs holds P0118 alone."""
+    p0118: Status = (True, True, False, False, 1, 0)
+    (event, periodic) = feed_codes(two_codes(), [(NEVER_FAILED, p0118)], [[False, True]])
+    assert isinstance(event, DtcEventRecord) and event.entry.code == "P0118"
+    assert periodic.dtcs == (DtcEntry("P0118", "ecm", True, True, False, False, 1, 0),)
+
+
+def test_codes_come_in_catalogue_order() -> None:
+    """Both codes change at step 1: two DTC events, P0117 then P0118; the periodic record lists
+    both, in the same order."""
+    p0117: Status = (True, True, False, False, 1, 1)
+    p0118: Status = (True, True, False, False, 1, 0)
+    steps = [(NEVER_FAILED, p0118), (p0117, p0118), (p0117, p0118)]
+    records = feed_codes(two_codes(), steps, [[False, True], [True, True], [False, False]])
+    assert [(r.step, r.entry.code) for r in records if isinstance(r, DtcEventRecord)] == [
+        (0, "P0118"),
+        (1, "P0117"),
+        (1, "P0118"),
+    ]
+    assert [entry.code for entry in records[-1].dtcs] == ["P0117", "P0118"]
+
+
+def test_edge_events_then_dtc_events_then_the_periodic_record() -> None:
+    """At step 99, the window's last sample: an abs_active edge and a P0117 change."""
+    pending: Status = (True, True, False, False, 1, 99)
+    steps = [(NEVER_FAILED,)] * 99 + [(pending,)]
+    changed = [[k == 99] for k in range(100)]
+    series = {"abs_active": [False] * 99 + [True]}
+    records = feed_codes(catalogue(), steps, changed, series)
+    assert [(type(r).__name__, r.vehicle_id) for r in records] == [
+        ("EventRecord", "VAN-001"),
+        ("DtcEventRecord", "VAN-001"),
+        ("PeriodicRecord", "VAN-001"),
+    ]
+    assert records[0].step == records[1].step == 99
+    assert records[2].dtcs == (DtcEntry("P0117", "ecm", True, True, False, False, 1, 99),)
+
+
+def test_a_status_change_on_a_parked_slot_is_refused() -> None:
+    aggregator = Aggregator(catalogue(), ("VAN-001",))
+    sample = make_sample(0, {}, [False], changed=np.array([[True]]))
+    with pytest.raises(AssertionError, match="parked"):
+        aggregator.feed(sample)
+
+
+def test_a_reported_code_has_failed_at_least_once() -> None:
+    with pytest.raises(ValueError, match="failed at least once"):
+        DtcEntry("P0117", "ecm", False, False, False, False, 0, NOT_FAILED)

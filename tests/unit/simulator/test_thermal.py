@@ -608,3 +608,55 @@ def test_parked_cooling_composes_and_stays_between_its_bounds(
     crossed = ambients[int(off // SECONDS_PER_DAY) : int(on // SECONDS_PER_DAY) + 1]
     low, high = min(temp, *crossed), max(temp, *crossed)
     assert low - 1e-9 <= whole[0] <= high + 1e-9
+
+
+# Caliper drag (spec section 6): the drag's work heats one disc through the same first-order law.
+
+
+@settings(max_examples=max(10, settings.default.max_examples // 5))
+@given(
+    speed=st.floats(min_value=1.0, max_value=25.0),
+    drag=st.floats(min_value=10.0, max_value=300.0),
+    capacity=st.floats(min_value=3400.0, max_value=4000.0),
+    steps=st.integers(min_value=1, max_value=3000),
+)
+def test_a_cruising_drag_heats_its_disc_by_the_first_order_law(
+    speed: float, drag: float, capacity: float, steps: int
+) -> None:
+    """At a constant speed without braking, from ambient, the dragging disc rises by
+    (P / C) tau (1 - e^(-t / tau)), P = 0.9 * F_d * v and tau = 600 / (1 + v / 6.667) s, after
+    t = steps * DT; the three other discs stay exactly at ambient."""
+    temp = np.full((1, 4), AMBIENT)
+    capacities = np.full((1, 4), capacity)
+    wheel_drag = np.array([[drag, 0.0, 0.0, 0.0]])
+    p, brake, v = params(), brakes(), one(speed)
+    for _ in range(steps):
+        temp = disc_step(
+            temp, one(0.0), v, v, v * PHYSICS_DT, AMBIENT, capacities, p, brake, wheel_drag
+        )
+    tau = 600 / (1 + speed / (20 / 3))
+    expected = 0.9 * drag * speed / capacity * tau * -math.expm1(-steps * PHYSICS_DT / tau)
+    assert temp[0, 0] - AMBIENT == pytest.approx(expected, rel=1e-9)
+    assert np.all(temp[0, 1:] == AMBIENT)
+
+
+@pytest.mark.parametrize(
+    ("speed", "tau", "rise"),
+    [
+        # P = 0.9 * 114.3 * 15 = 1543 W, tau = 600 / (1 + 15 / 6.667), P tau / 3700 J/K.
+        (15.0, 184.6, 77.0),
+        # The 90 km/h rural cruise: P = 2571 W, tau = 600 / (1 + 25 / 6.667).
+        (25.0, 126.3, 87.8),
+    ],
+)
+def test_the_caliper_drag_steady_rise(speed: float, tau: float, rise: float) -> None:
+    """Order of magnitude of the committed caliper_drag (40 Nm on the nominal 0.35 m tyre, F_d =
+    114.3 N): the steady rise above the other front disc while cruising, 20 tau simulated."""
+    temp = np.full((1, 4), AMBIENT)
+    wheel_drag = np.array([[40 / 0.35, 0.0, 0.0, 0.0]])
+    p, brake, v = params(), brakes(), one(speed)
+    for _ in range(int(20 * tau / PHYSICS_DT)):
+        temp = disc_step(
+            temp, one(0.0), v, v, v * PHYSICS_DT, AMBIENT, NOMINAL, p, brake, wheel_drag
+        )
+    assert temp[0, 0] - temp[0, 1] == pytest.approx(rise, abs=0.05)

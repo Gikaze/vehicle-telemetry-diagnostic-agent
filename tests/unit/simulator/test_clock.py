@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from simulator.clock import StepClock
+from simulator.clock import StepClock, step_of
 from simulator.config_files import load_stream_config, start_date, stream_config
 from simulator.constants import PHYSICS_DT
 from simulator.params import ConfigError, config_path
@@ -63,6 +63,30 @@ def test_the_start_date_moves_every_stamp() -> None:
 def test_a_negative_step_is_refused() -> None:
     with pytest.raises(ValueError):
         StepClock(datetime.date(2026, 1, 5)).timestamp(-1)
+
+
+@pytest.mark.parametrize(
+    ("day", "time"), [(0, "00:00"), (0, "08:00"), (0, "09:30"), (0, "23:59"), (3, "07:05")]
+)
+def test_step_of_is_the_stamped_time(day: int, time: str) -> None:
+    """step_of's step is stamped at that day and time (the stamps are checked above against the
+    standard library)."""
+    start = datetime.date(2026, 1, 5)
+    step = step_of(day, time)
+    assert StepClock(start).timestamp(step) == expected(start, step)
+    date = (start + datetime.timedelta(days=day)).isoformat()
+    assert StepClock(start).timestamp(step) == f"{date}T{time}:00.000Z"
+
+
+@pytest.mark.parametrize("time", ["8:00", "08:0", "24:00", "07:60", "0800", "08:00:00", ""])
+def test_step_of_refuses_a_malformed_time(time: str) -> None:
+    with pytest.raises(ValueError, match="HH:MM"):
+        step_of(0, time)
+
+
+def test_step_of_refuses_a_negative_day() -> None:
+    with pytest.raises(ValueError, match="must not be negative"):
+        step_of(-1, "08:00")
 
 
 def test_the_configured_start_date() -> None:

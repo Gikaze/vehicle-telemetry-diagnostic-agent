@@ -167,8 +167,8 @@ def nan_at(monkeypatch: pytest.MonkeyPatch, slot: int, active: bool) -> None:
     original = FleetSimulation._measure
     done = []
 
-    def measure(self, true, z):
-        measured = original(self, true, z)
+    def measure(self, true, z, k):
+        measured = original(self, true, z, k)
         moving = bool(true.drive.active[slot])
         due = (
             moving and abs(true.drive.time[slot] - 10.0) < PHYSICS_DT / 2 if active else not moving

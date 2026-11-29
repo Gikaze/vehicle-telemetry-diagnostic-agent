@@ -20,5 +20,10 @@ def catalogue_path() -> Path:
     return simulator_home() / "catalogue.yaml"
 
 
+def scenarios_dir() -> Path:
+    """Directory of the fault scenario files, one `<name>.yaml` per scenario."""
+    return simulator_home() / "scenarios"
+
+
 def schema_path() -> Path:
     return simulator_home() / "schema" / "telemetry.schema.json"

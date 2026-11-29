@@ -19,7 +19,7 @@ from driven import short_plans
 from jsonschema import Draft202012Validator
 
 from simulator import stream
-from simulator.aggregator import EventRecord, PeriodicRecord
+from simulator.aggregator import DtcEntry, DtcEventRecord, EventRecord, PeriodicRecord
 from simulator.catalogue import Signal, catalogue
 from simulator.clock import StepClock
 from simulator.fleet import load_fleet
@@ -135,7 +135,7 @@ def test_every_number_is_written_with_its_resolution_s_decimals(run) -> None:
 
 def test_keys_come_in_the_fixed_order(run) -> None:
     for doc in documents(run):
-        assert list(doc) == [*ENVELOPE, "signals"]
+        assert list(doc) == [*ENVELOPE, "signals", "dtcs"]
         assert list(doc["signals"]) == list(catalogue().names)
         for signal in catalogue().signals:
             expected = ["mean", "min", "max", "last"] if signal.is_number else ["last", "count"]
@@ -157,6 +157,14 @@ def test_the_envelope_carries_the_message_and_its_time(run) -> None:
         assert doc["window_s"] == record.steps / 10
         assert payload.partition_key == record.vehicle_id
         assert b"\n" not in payload.data and payload.data.isascii()
+
+
+def test_without_codes_every_message_ends_with_an_empty_dtcs_list(run) -> None:
+    """D12: a run without a fault scenario differs from the stream before fault codes only by
+    `,"dtcs":[]` before the closing brace of each message."""
+    for payload in run[1]:
+        assert payload.data.endswith(b',"dtcs":[]}'), payload.data[-40:]
+        assert payload.data.count(b'"dtcs"') == 1
 
 
 def test_a_duplicate_has_the_same_bytes(run) -> None:
@@ -190,7 +198,7 @@ def test_window_s_is_written_from_the_steps() -> None:
     would print 0.30000000000000004)."""
     serialiser = Serialiser(catalogue(), StepClock(START))
     for steps in range(1, 101):
-        record = PeriodicRecord("VAN-001", 0, steps, True, numeric_stats(), boolean_stats())
+        record = PeriodicRecord("VAN-001", 0, steps, True, numeric_stats(), boolean_stats(), ())
         text = f"{steps // 10}.{steps % 10}".encode()
         assert b'"window_s":' + text + b"," in serialiser.encode(Sequenced(0, record)).data
 
@@ -208,10 +216,42 @@ def test_an_event_message_byte_for_byte() -> None:
     validator().validate(json.loads(payload.data))
 
 
+P0117_PENDING = DtcEntry("P0117", "ecm", True, True, False, False, 1, 216_370)
+P0117_TEXT = (
+    b'{"code":"P0117","ecu":"ecm","test_failed":true,"pending":true,"confirmed":false,'
+    b'"warning_indicator":false,"failed_cycles":1,"first_failed":"2026-01-05T06:00:37.000Z"}'
+)
+
+
+def test_a_periodic_message_carries_its_codes_after_the_signals() -> None:
+    """The entry's keys in their fixed order, first_failed the time of its step (216 370 steps
+    of 0.1 s after midnight is 06:00:37.000), the list last in the message."""
+    serialiser = Serialiser(catalogue(), StepClock(START))
+    record = PeriodicRecord(
+        "VAN-017", 270_000, 100, False, numeric_stats(), boolean_stats(), (P0117_PENDING,)
+    )
+    data = serialiser.encode(Sequenced(3, record)).data
+    assert data.endswith(b'},"dtcs":[' + P0117_TEXT + b"]}")
+    validator().validate(json.loads(data))
+
+
+def test_a_dtc_event_message_byte_for_byte() -> None:
+    serialiser = Serialiser(catalogue(), StepClock(START))
+    message = Sequenced(18, DtcEventRecord("VAN-017", 270_123, P0117_PENDING))
+    payload = serialiser.encode(message)
+    assert payload == Payload(
+        "VAN-017",
+        b'{"message_type":"event","schema_version":1,"vehicle_id":"VAN-017","seq":18,'
+        b'"window_start":"2026-01-05T07:30:12.300Z","window_s":0.1,'
+        b'"trigger":{"signal":"dtcs","dtc":' + P0117_TEXT + b"}}",
+    )
+    validator().validate(json.loads(payload.data))
+
+
 def test_a_nan_is_refused() -> None:
     numeric = list(numeric_stats())
     numeric[0] = (math.nan, 0.0, 0.0, 0.0)
-    record = PeriodicRecord("VAN-001", 0, 100, False, tuple(numeric), boolean_stats())
+    record = PeriodicRecord("VAN-001", 0, 100, False, tuple(numeric), boolean_stats(), ())
     with pytest.raises(ValueError):
         Serialiser(catalogue(), StepClock(START)).encode(Sequenced(0, record))
 
@@ -222,7 +262,7 @@ def test_only_records_are_serialised() -> None:
 
 
 def test_the_start_date_applies() -> None:
-    record = PeriodicRecord("VAN-001", 216_370, 100, False, numeric_stats(), boolean_stats())
+    record = PeriodicRecord("VAN-001", 216_370, 100, False, numeric_stats(), boolean_stats(), ())
     stamps = [
         json.loads(Serialiser(catalogue(), StepClock(day)).encode(Sequenced(0, record)).data)[
             "window_start"

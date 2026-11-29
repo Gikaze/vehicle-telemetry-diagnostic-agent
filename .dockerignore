@@ -12,6 +12,7 @@
 # The data files under SIM_HOME.
 !simulator/catalogue.yaml
 !simulator/config/
+!simulator/scenarios/
 !simulator/schema/
 
 # Host bytecode inside the exceptions above (another interpreter's, and stale): after them.

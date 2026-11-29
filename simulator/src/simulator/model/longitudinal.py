@@ -6,6 +6,11 @@ limits and by engine power: traction force F_trac <= engine_power_max / max(v, v
 saturates at high speed.
 The force needed for the commanded acceleration is split into traction (pedal) or, when it is
 negative beyond engine braking, brake force.
+
+A fault can add a resisting force `drag` (N, per vehicle, >= 0; the caliper_drag scenario, spec
+section 6): it counts with the external forces, so the traction rises and the brake force falls by
+it through the same laws, and the power limit leaves that much less force to accelerate. Vehicles
+with no drag (drag == 0, or drag None) keep the exact arithmetic of the fault-free model.
 """
 
 from dataclasses import dataclass
@@ -60,13 +65,21 @@ def road_forces(
     mass: np.ndarray,
     density: float,
     p: LongitudinalParameters,
+    drag: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Net external force without traction or brakes (gravity, drag, rolling resistance), N."""
+    """Net external force without traction or brakes (gravity, aerodynamic drag, rolling
+    resistance, and a fault's resisting force `drag`), N."""
     moving = speed > 0
     resistance = drag_force(speed, density, p.drag_area) + rolling_force(
         mass, grade, p.rolling_resistance
     )
-    return grade_force(mass, grade) - np.where(moving, resistance, 0.0)
+    external = grade_force(mass, grade) - np.where(moving, resistance, 0.0)
+    if drag is None:
+        return external
+    if not np.all(drag >= 0):  # also rejects NaN
+        raise ValueError("a fault's resisting force must be non-negative and not NaN")
+    # x - (+0.0) is x bit for bit (IEEE 754, -0.0 included): no drag keeps the fault-free values.
+    return external - drag
 
 
 def traction_force_limit(speed: np.ndarray, p: LongitudinalParameters) -> np.ndarray:
@@ -80,9 +93,10 @@ def acceleration_limits(
     mass: np.ndarray,
     density: float,
     p: LongitudinalParameters,
+    drag: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """(lowest, highest) achievable acceleration: service braking, and accel_max or power."""
-    external = road_forces(speed, grade, mass, density, p)
+    external = road_forces(speed, grade, mass, density, p, drag)
     power_limited = (traction_force_limit(speed, p) + external) / mass
     highest = np.minimum(p.accel_max, power_limited)
     lowest = np.full_like(highest, -p.decel_service_max)
@@ -96,14 +110,15 @@ def split_forces(
     mass: np.ndarray,
     density: float,
     p: LongitudinalParameters,
+    drag: np.ndarray | None = None,
 ) -> Forces:
     """Traction and brake forces that produce `accel` given gravity and resistances.
 
     With the pedal fully released the engine drags with engine_braking_decel; a smaller negative
-    force is a partly released pedal. The brakes supply only what drag, rolling resistance and
-    full engine braking do not.
+    force is a partly released pedal. The brakes supply only what drag, rolling resistance, a
+    fault's resisting force and full engine braking do not.
     """
-    required = mass * accel - road_forces(speed, grade, mass, density, p)
+    required = mass * accel - road_forces(speed, grade, mass, density, p, drag)
     engine_braking = np.where(speed > 0, engine_braking_force(mass, p.engine_braking_decel), 0.0)
     engine = np.maximum(required, -engine_braking)
     brake = np.maximum(-required - engine_braking, 0.0)

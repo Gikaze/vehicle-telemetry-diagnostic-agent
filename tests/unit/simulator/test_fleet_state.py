@@ -1,11 +1,13 @@
 """Fleet loop (fleet_state.py): call sites, carried state, trip schedule and loop invariants
 (spec section 4, FR-16, NFR-15)."""
 
+import dataclasses
 import math
 from dataclasses import dataclass, field, fields, is_dataclass
 
 import numpy as np
 import pytest
+import yaml
 from driven import TEMPERATURE_ATOL, lateral_tolerance, short_plans
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -13,14 +15,16 @@ from hypothesis import strategies as st
 from simulator.catalogue import catalogue
 from simulator.config_files import NOISE_FREE, van_model
 from simulator.constants import PHYSICS_DT, RAD_S_TO_RPM, SECONDS_PER_DAY
-from simulator.fleet import load_fleet
+from simulator.fleet import draw_vehicle_parameters, fleet_config, load_fleet
 from simulator.fleet_day import TripTiming, check_trip_overruns
 from simulator.fleet_state import STATIC, FleetSample, FleetSimulation, PlanDay
 from simulator.model import ecu
 from simulator.model.powertrain import select_gear
 from simulator.model.thermal import coolant_target_temperature, disc_cooling_tau
+from simulator.paths import scenarios_dir
 from simulator.profile.day_plan import DayPlan
 from simulator.profile_config import trip_overrun_bound
+from simulator.scenarios import VehicleTargets, load_scenario
 from simulator.sensors import encode, error_bound, from_catalogue_unit, to_catalogue_unit
 
 HOUR = 3600.0
@@ -69,8 +73,10 @@ class Run:
         return f"Run(samples={len(self.samples)}, trips={[len(t) for t in self.trips]})"
 
 
-def drive_fleet(seed: int, vans: int, plan_day: PlanDay, days: int = 1) -> Run:
-    sim = FleetSimulation(seed, load_fleet(size=vans), plan_day)
+def drive_fleet(
+    seed: int, vans: int, plan_day: PlanDay, days: int = 1, scenarios: tuple = ()
+) -> Run:
+    sim = FleetSimulation(seed, load_fleet(size=vans), plan_day, scenarios)
     samples: list[FleetSample] = []
     trips: list[list[Trip]] = [[] for _ in range(vans)]
     current: list[Trip | None] = [None] * vans
@@ -155,10 +161,17 @@ def test_disc_temperatures_follow_the_exact_step_law(run: Run) -> None:
     """T' = T_a + (T - T_a) e^(-DT/tau) + (P/C) tau (1 - e^(-DT/tau)) between consecutive
     samples and into the end state, with P = brake_energy_to_disc * share * F_brake * (s' - s) / DT
     (0 on a held step) and tau at the step's mean speed; a held step never heats."""
+    assert check_disc_law(run, all_trips(run)) > 0
+
+
+def check_disc_law(run: Run, trips: list[Trip], drag_wheel: int | None = None) -> int:
+    """The disc law of test_disc_temperatures_follow_the_exact_step_law on `trips`, plus, on wheel
+    `drag_wheel`, brake_energy_to_disc * F_d * (s' - s) / DT from each step's drag_force (0 on a
+    held step). The number of held steps that moved."""
     p, brakes = run.sim.p.discs, run.sim.p.brakes
     share = np.array([brakes.front_share / 2] * 2 + [(1 - brakes.front_share) / 2] * 2)
     held_count = 0
-    for trip in all_trips(run):
+    for trip in trips:
         speed, next_speed = (
             trip.true(lambda t: t.drive.speed),
             trip.true(lambda t: t.drive.next_speed),
@@ -169,19 +182,20 @@ def test_disc_temperatures_follow_the_exact_step_law(run: Run) -> None:
         temp = trip.true(lambda t: t.disc_temp)
         held = (speed == 0) & (next_speed == 0)
         power = np.where(held, 0.0, brakes.energy_to_disc * force * distance / PHYSICS_DT)
+        wheel_power = power[:, None] * share
+        if drag_wheel is not None:
+            drag = trip.true(lambda t: t.drive.drag_force)
+            work = np.where(held, 0.0, brakes.energy_to_disc * drag * distance / PHYSICS_DT)
+            wheel_power[:, drag_wheel] += work
         tau = disc_cooling_tau((speed + next_speed) / 2, p)[:, None]
         decay = -np.expm1(-PHYSICS_DT / tau)
         capacity = run.sim.capacity[trip.slot]
-        expected = (
-            temp
-            - (temp - ambient[:, None]) * decay
-            + power[:, None] * share / capacity * tau * decay
-        )
+        expected = temp - (temp - ambient[:, None]) * decay + wheel_power / capacity * tau * decay
         after = np.vstack([temp[1:], trip.end.disc])
         np.testing.assert_allclose(after, expected, rtol=1e-12, atol=TEMPERATURE_ATOL)
         assert np.all(after[held] <= temp[held])
         held_count += int(np.sum(held & (distance > 0)))
-    assert held_count > 0
+    return held_count
 
 
 def test_tyre_temperatures_follow_the_mean_speed_target(run: Run) -> None:
@@ -474,7 +488,8 @@ def check_invariants(run: Run) -> None:
     bias = np.abs((1 + true(lambda t: t.slip_rear)) * p.wheels.radius_nominal / radius - 1)
     tolerance = lateral_tolerance(speed, yaw, bias, p.sensors)
     assert np.all(np.abs(m["accel_lat"] - v_m * psi_m) <= tolerance + 1e-9)
-    # Heating only with braking: on a step without brake work the discs move towards ambient.
+    # Heating only with braking, or with a fault's drag on its own wheel: on a step without that
+    # work the discs move towards ambient.
     for trip in all_trips(run):
         temp = trip.true(lambda t: t.disc_temp)
         after = np.vstack([temp[1:], trip.end.disc])
@@ -483,7 +498,11 @@ def check_invariants(run: Run) -> None:
             trip.true(lambda t: t.drive.next_speed),
         )
         force = trip.true(lambda t: t.drive.brake_force)
-        idle = ((speed == 0) & (next_speed == 0)) | (force == 0)
+        dragging = trip.true(lambda t: t.drive.drag_force) > 0
+        drag_wheel = np.arange(4) == run.sim.faults.drag_wheel[trip.slot]
+        idle = (((speed == 0) & (next_speed == 0)) | (force == 0))[:, None] & ~(
+            dragging[:, None] & drag_wheel[None, :]
+        )
         ambient = np.array([sample.true.ambient.temperature for sample in trip.rows])[:, None]
         rise, next_rise = (temp - ambient)[idle], (after - ambient)[idle]
         assert np.all(np.abs(next_rise) <= np.abs(rise)) and np.all(rise * next_rise >= 0)
@@ -515,3 +534,327 @@ def test_loop_invariants_on_the_four_trip_run(run: Run) -> None:
 )
 def test_loop_invariants(seed: int, durations: list[float], pause: float) -> None:
     check_invariants(drive_fleet(seed, 3, short_plans(durations, [pause])))
+
+
+# Caliper drag (spec section 6) through the fleet loop: two vans, two trips of 200 s; the drag on
+# VAN-002's front left wheel starts mid trip 0 (run `mid_trip`) or while it is parked between its
+# trips (run `parked`), against the same fleet without the scenario (run `baseline`).
+
+CALIPER_SEED = 42
+CALIPER_PLANS = short_plans([200.0, 200.0], [60.0])
+TARGET = 1  # slot of VAN-002
+FL = 0  # WHEELS index of the committed wheel
+
+
+@dataclass(frozen=True)
+class FaultRun:
+    run: Run
+    start: int  # first fleet step of the fault window
+
+
+def caliper_on_target(start: int):
+    scenario = load_scenario("caliper_drag")
+    assert scenario.effect.wheel == "fl"
+    return dataclasses.replace(
+        scenario, targets=VehicleTargets(("VAN-002",)), start_step=start, end_step=None
+    )
+
+
+@pytest.fixture(scope="module")
+def baseline() -> Run:
+    return drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS)
+
+
+@pytest.fixture(scope="module")
+def mid_trip(baseline: Run) -> FaultRun:
+    """Start at the first step of trip 0, 60 s or more in, where VAN-002 moves over the step."""
+    rows = baseline.trips[TARGET][0].rows
+    start = next(
+        s.step
+        for s in rows[600:]
+        if s.true.drive.speed[TARGET] > 0 and s.true.drive.next_speed[TARGET] > 0
+    )
+    runs = (caliper_on_target(start),)
+    return FaultRun(drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS, scenarios=runs), start)
+
+
+@pytest.fixture(scope="module")
+def parked(baseline: Run) -> FaultRun:
+    """Start 5 s after VAN-002's first ignition off, before its second trip."""
+    first, second = baseline.trips[TARGET]
+    start = int(first.steps[-1]) + 1 + 50
+    assert start < second.steps[0]
+    runs = (caliper_on_target(start),)
+    return FaultRun(drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS, scenarios=runs), start)
+
+
+def drag_expected(trip: Trip, start: int) -> np.ndarray:
+    """F_d = 40 Nm / the van's drawn tyre radius (fleet.py, PARAMETERS stream) on every step from
+    `start` on where the wheel turns: not at rest at both ends, not held at a stop."""
+    vehicle = load_fleet(size=2)[TARGET]
+    radius = draw_vehicle_parameters(
+        CALIPER_SEED, vehicle, van_model(), fleet_config()
+    ).tyre_rolling_radius
+    speed, next_speed = trip.true(lambda t: t.drive.speed), trip.true(lambda t: t.drive.next_speed)
+    stopped = trip.true(lambda t: t.drive.stopped)
+    turning = ~((speed == 0) & (next_speed == 0)) & ~stopped
+    return np.where((trip.steps >= start) & turning, 40.0 / radius, 0.0)
+
+
+def slot_rows(run: Run, slot: int) -> dict[int, bytes]:
+    """Per step, the bytes of every true and measured value of `slot` (per-slot arrays at that
+    slot, fleet-wide values whole)."""
+    n = run.sim.n
+
+    def slot_bytes(value) -> bytes:
+        if is_dataclass(value):
+            return b"".join(slot_bytes(getattr(value, f.name)) for f in fields(value))
+        array = np.asarray(value)
+        if array.ndim and array.shape[0] == n:
+            array = array[slot]
+        return str(array.dtype).encode() + np.ascontiguousarray(array).tobytes()
+
+    return {
+        sample.step: slot_bytes(sample.true)
+        + b"".join(name.encode() + value[slot].tobytes() for name, value in sample.measured.items())
+        for sample in run.samples
+        if sample.active[slot]
+    }
+
+
+def test_a_van_without_the_fault_is_bit_identical(baseline: Run, mid_trip: FaultRun) -> None:
+    """D4: VAN-001's true and measured values, step by step, are those of the run without the
+    scenario; VAN-002's are not."""
+    assert slot_rows(mid_trip.run, 0) == slot_rows(baseline, 0)
+    assert slot_rows(mid_trip.run, TARGET) != slot_rows(baseline, TARGET)
+
+
+def test_the_drag_acts_from_the_start_step_while_the_wheel_turns(mid_trip: FaultRun) -> None:
+    trips = mid_trip.run.trips[TARGET]
+    for trip in trips:
+        acted = trip.true(lambda t: t.drive.drag_force)
+        expected = drag_expected(trip, mid_trip.start)
+        assert np.array_equal(acted, expected)
+    # Preconditions: the drag acts at the start step itself, and some steps after the start are
+    # at rest (where it must not act).
+    first = trips[0]
+    acted = first.true(lambda t: t.drive.drag_force)
+    assert acted[np.flatnonzero(first.steps == mid_trip.start)[0]] > 0
+    speed, next_speed = (
+        first.true(lambda t: t.drive.speed),
+        first.true(lambda t: t.drive.next_speed),
+    )
+    at_rest = (speed == 0) & (next_speed == 0) & (first.steps >= mid_trip.start)
+    assert at_rest.any() and np.all(acted[at_rest] == 0)
+    # VAN-001 has no fault.
+    for trip in mid_trip.run.trips[0]:
+        assert np.all(trip.true(lambda t: t.drive.drag_force) == 0)
+
+
+def test_a_van_parked_at_the_start_gets_the_drag_from_its_next_trip(
+    baseline: Run, parked: FaultRun
+) -> None:
+    """D3: trip 0, which ended before the start, is bit-identical to the run without the fault;
+    the drag acts on trip 1 from its first step where the wheel turns."""
+    first, second = parked.run.trips[TARGET]
+    assert np.all(first.true(lambda t: t.drive.drag_force) == 0)
+    before = {k: v for k, v in slot_rows(baseline, TARGET).items() if k < parked.start}
+    assert {k: v for k, v in slot_rows(parked.run, TARGET).items() if k < parked.start} == before
+    assert second.steps[0] > parked.start
+    acted = second.true(lambda t: t.drive.drag_force)
+    assert np.array_equal(acted, drag_expected(second, parked.start)) and acted.any()
+
+
+def test_the_drag_heats_its_disc_by_the_exact_step_law(mid_trip: FaultRun) -> None:
+    check_disc_law(mid_trip.run, mid_trip.run.trips[TARGET], drag_wheel=FL)
+    check_disc_law(mid_trip.run, mid_trip.run.trips[0])
+
+
+def test_the_drag_changes_the_speed_only_through_the_power_limit(
+    baseline: Run, mid_trip: FaultRun
+) -> None:
+    """Q1: the planner sets the acceleration, so the target's speed follows the run without the
+    fault until a step where that run's traction was at the engine power limit (pedal demand 1),
+    if any."""
+    free, dragged = baseline.trips[TARGET], mid_trip.run.trips[TARGET]
+    for a, b in zip(free, dragged, strict=True):
+        n = min(len(a.rows), len(b.rows))
+        speed_a = a.true(lambda t: t.drive.next_speed)[:n]
+        speed_b = b.true(lambda t: t.drive.next_speed)[:n]
+        differ = np.flatnonzero(speed_a != speed_b)
+        if differ.size:
+            assert a.true(lambda t: t.pedal_demand)[differ[0]] >= 1 - 1e-9
+            break
+        assert len(a.rows) == len(b.rows)
+
+
+def test_loop_invariants_with_a_caliper_drag(mid_trip: FaultRun) -> None:
+    check_invariants(mid_trip.run)
+
+
+def test_the_drag_acts_on_the_axle_of_its_wheel(mid_trip: FaultRun) -> None:
+    """The front-left drag enters the front axle force: sigma_front = (-share * F_brake - F_d) /
+    (C * F_z,front) and sigma_rear = (F_engine - (1 - share) * F_brake) / (C * F_z,rear), static
+    axle loads from the van's mass (van_model.yaml)."""
+    model = van_model()
+    share, stiffness = model.si("front_brake_share"), model.si("tyre_slip_stiffness")
+    empty = model.si("mass_empty")
+    mass = mid_trip.run.sim.mass[TARGET]
+    rear_load = 9.80665 * (
+        model.si("unladen_rear_axle_share") * empty
+        + model.si("payload_rear_axle_share") * (mass - empty)
+    )
+    front_load = 9.80665 * mass - rear_load
+    dragged = 0
+    for trip in mid_trip.run.trips[TARGET]:
+        brake = trip.true(lambda t: t.drive.brake_force)
+        engine = trip.true(lambda t: t.drive.engine_force)
+        drag = trip.true(lambda t: t.drive.drag_force)
+        front = (-share * brake - drag) / (stiffness * front_load)
+        rear = (engine - (1 - share) * brake) / (stiffness * rear_load)
+        np.testing.assert_allclose(trip.true(lambda t: t.slip_front), front, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(trip.true(lambda t: t.slip_rear), rear, rtol=1e-12, atol=1e-15)
+        dragged += int(np.sum(drag > 0))
+    assert dragged > 0
+
+
+# Coolant sensor short (spec section 6) and P0117 (FR-18) through the fleet loop: VAN-002's sensor
+# shorts at the same step as the caliper drag above (run `shorted`), or for 30 s only
+# (run `short_ended`), against the same fleet without the scenario (run `baseline`).
+
+SHORT_FOR = 300  # steps: 30 s
+
+
+def short_on_target(start: int, end: int | None = None):
+    return dataclasses.replace(
+        load_scenario("coolant_sensor_short"),
+        targets=VehicleTargets(("VAN-002",)),
+        start_step=start,
+        end_step=end,
+    )
+
+
+def stuck_value() -> float:
+    """The committed stuck_value, read from the file."""
+    document = yaml.safe_load((scenarios_dir() / "coolant_sensor_short.yaml").read_text())
+    return float(document["params"]["stuck_value"]["value"])
+
+
+@pytest.fixture(scope="module")
+def shorted(mid_trip: FaultRun) -> FaultRun:
+    scenarios = (short_on_target(mid_trip.start),)
+    return FaultRun(
+        drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS, scenarios=scenarios), mid_trip.start
+    )
+
+
+@pytest.fixture(scope="module")
+def short_ended(mid_trip: FaultRun) -> FaultRun:
+    scenarios = (short_on_target(mid_trip.start, mid_trip.start + SHORT_FOR),)
+    return FaultRun(
+        drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS, scenarios=scenarios), mid_trip.start
+    )
+
+
+def target_rows(run: Run) -> dict[int, FleetSample]:
+    return {sample.step: sample for sample in run.samples if sample.active[TARGET]}
+
+
+def p0117(sample: FleetSample, slot: int = TARGET) -> tuple:
+    """(test_failed, pending, confirmed, warning_indicator, failed_cycles, first_failed, present,
+    changed) of P0117, the catalogue's only code, for `slot` after the sample's step."""
+    d = sample.dtc
+    return (
+        bool(d.test_failed[slot, 0]),
+        bool(d.pending[slot, 0]),
+        bool(d.confirmed[slot, 0]),
+        bool(d.warning_indicator[slot, 0]),
+        int(d.failed_cycles[slot, 0]),
+        int(d.first_failed[slot, 0]),
+        bool(d.present[slot, 0]),
+        bool(sample.dtc_changed[slot, 0]),
+    )
+
+
+CLEAN = (False, False, False, False, 0, -1, False, False)
+
+
+def test_a_shorted_sensor_reads_its_stuck_value_and_nothing_else_moves(
+    baseline: Run, shorted: FaultRun
+) -> None:
+    """D7: from the start step, the emitted coolant_temp is exactly the stuck value; before it,
+    the reading of the run without the fault. Every true value and every other measured signal of
+    VAN-002 are bit-identical to that run (the noise draws are not shifted), and VAN-001 is
+    bit-identical."""
+    assert slot_rows(shorted.run, 0) == slot_rows(baseline, 0)
+    free, faulted = target_rows(baseline), target_rows(shorted.run)
+    assert free.keys() == faulted.keys()
+    stuck = stuck_value()
+    after = 0
+    for step, sample in faulted.items():
+        reference = free[step]
+        coolant = sample.measured["coolant_temp"][TARGET]
+        if step >= shorted.start:
+            assert coolant == stuck
+            after += 1
+        else:
+            assert coolant == reference.measured["coolant_temp"][TARGET]
+        assert sample_bytes(sample.true) == sample_bytes(reference.true)
+        for name, value in sample.measured.items():
+            if name != "coolant_temp":
+                assert value[TARGET] == reference.measured[name][TARGET], (step, name)
+    assert after > 0 and len(faulted) > after
+    # The true coolant stays in the regulated range, far below the stuck reading.
+    assert max(s.true.coolant_temp[TARGET] for s in faulted.values()) < stuck - 40
+
+
+def test_p0117_is_pending_at_the_short_and_confirmed_on_the_next_trip(shorted: FaultRun) -> None:
+    """FR-18 through the fleet loop: failed and pending (one failed cycle) from the start step,
+    confirmed with the warning at the first step of the next trip (the second failed cycle), and
+    carried while parked; VAN-001 never has the code."""
+    second = int(shorted.run.trips[TARGET][1].steps[0])
+    start = shorted.start
+    for sample in shorted.run.samples:
+        k = sample.step
+        if k < start:
+            expected = CLEAN
+        elif k < second:
+            expected = (True, True, False, False, 1, start, True, k == start)
+        else:
+            expected = (True, True, True, True, 2, start, True, k == second)
+        assert p0117(sample) == expected, k
+        assert p0117(sample, 0) == CLEAN, k
+
+
+def test_a_short_that_ends_clears_test_failed_then_pending(
+    baseline: Run, short_ended: FaultRun
+) -> None:
+    """The short acts on [start, start + 30 s), inside trip 0. test_failed clears at the first
+    passed report; pending stays through trip 0 (it failed), and is cleared at the last step of
+    trip 1, a cycle without a failed report; never confirmed. After the end the reading is the
+    sensor's again."""
+    first, second = short_ended.run.trips[TARGET]
+    start, end = short_ended.start, short_ended.start + SHORT_FOR
+    assert first.steps[0] < start < end <= first.steps[-1]
+    last = int(second.steps[-1])
+    free = target_rows(baseline)
+    for sample in short_ended.run.samples:
+        k = sample.step
+        if k < start:
+            expected = CLEAN
+        elif k < end:
+            expected = (True, True, False, False, 1, start, True, k == start)
+        elif k < last:
+            expected = (False, True, False, False, 1, start, True, k == end)
+        else:
+            expected = (False, False, False, False, 1, start, True, k == last)
+        assert p0117(sample) == expected, k
+        if sample.active[TARGET] and k >= end:
+            reading = sample.measured["coolant_temp"][TARGET]
+            assert reading == free[k].measured["coolant_temp"][TARGET]
+
+
+def test_loop_invariants_with_a_coolant_short(shorted: FaultRun) -> None:
+    """The loop invariants hold; the coolant band and rate are not loop invariants (they are
+    checked on the true state by test_thermal.py and on the stream by plausibility.py)."""
+    check_invariants(shorted.run)

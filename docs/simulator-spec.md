@@ -142,6 +142,19 @@ a trip's first sample never sends one. Within a step, a vehicle's events come be
 window that closes at that step, which counts the same edges. No event is sent in a normal v1.0 stream (section
 8: ABS, TCS and ESC never intervene); DTC events come with the fault overlay (section 6).
 
+**Fault codes.** Every periodic message carries `dtcs` after `signals`, always present: the codes that failed at
+least once in the run, with their status after the window's last step, in catalogue order; an empty list
+without codes. An entry holds `code`, `ecu`, `test_failed`, `pending`, `confirmed`, `warning_indicator`,
+`failed_cycles` and `first_failed`, the time of the first failed report (same time stamp form as
+`window_start`). At a step where one of the four status bits of a code changes (not `failed_cycles` alone), a
+**DTC event** is sent with `trigger: {signal: "dtcs", dtc: <entry>}`, the code's status after that step, and the
+same `window_start` and `window_s` rules as the other events. Within a step, a vehicle's boolean-edge events
+come first, then its DTC events in catalogue order, then the periodic message of a window that closes at that
+step. A normal v1.0 stream (no fault scenario) sends no DTC event, and every `dtcs` is empty. The schema
+(`simulator/schema/telemetry.schema.json`) defines one entry per code of the catalogue's `diagnostics` section;
+uniqueness and order of the codes are guaranteed by the simulator, not by the schema. `schema_version` stays 1:
+no version of the format has been released yet.
+
 **Message envelope.** Every message carries `message_type` (`periodic` or `event`), `schema_version`,
 `vehicle_id`, `seq` (monotonic sequence counter), `window_start` and `window_s`, similar in spirit to end-to-end
 protection counters on vehicle networks. For an event, `window_start` is the time of the sample where the edge
@@ -151,10 +164,10 @@ is seen and `window_s` is 0.1, the physics step that sample describes (section 4
 `simulator/config/stream.yaml`; a step becomes a time stamp in whole milliseconds (`step × 100`), ISO 8601
 UTC such as `2026-01-05T06:00:37.000Z`, never through float seconds (`simulator/src/simulator/clock.py`). A
 message is one compact JSON object (`simulator/src/simulator/serialise.py`): envelope keys in the order above,
-then `signals` (in catalogue order; `mean`, `min`, `max`, `last` or `last`, `count`) or `trigger`; numbers as
-the shortest decimal that reads back to the same float, `window_s` from the whole number of steps (0.3, not
-0.30000000000000004); no NaN. The same seed gives the same bytes on the same machine and numpy build; the
-partition key of a message is its vehicle ID.
+then `signals` (in catalogue order; `mean`, `min`, `max`, `last` or `last`, `count`) and `dtcs` (entry keys in
+the order above), or `trigger`; numbers as the shortest decimal that reads back to the same float, `window_s`
+from the whole number of steps (0.3, not 0.30000000000000004); no NaN. The same seed gives the same bytes on the
+same machine and numpy build; the partition key of a message is its vehicle ID.
 
 **Delivery realism.** The transport layer injects, at configurable rates: gaps (e.g. tunnels), duplicates and
 out-of-order delivery. The pipeline must ingest idempotently: a duplicate never creates a second measurement,
@@ -179,20 +192,22 @@ does not keep order, and a retried record lands after records sent later: a cons
 messages by `seq`.
 
 **Message identity.** `seq` restarts at 0 on every run. Within a run, a message is identified by `vehicle_id`,
-`message_type` and `window_start`, and an event also by `trigger.signal` (several events can share a step).
-Nothing in the envelope tells two runs apart: two runs over the same start date, whatever their seeds, produce
-the same identities. How the M2 pipeline keeps runs apart for idempotent ingestion is left to M2. `seq` orders a
-vehicle's messages and shows gaps within a run.
+`message_type` and `window_start`, and an event also by `trigger.signal`, a DTC event also by `trigger.dtc.code`
+(several events can share a step). Nothing in the envelope tells two runs apart: two runs over the same start
+date, whatever their seeds, produce the same identities. How the M2 pipeline keeps runs apart for idempotent
+ingestion is left to M2. `seq` orders a vehicle's messages and shows gaps within a run.
 
 **Running the stream.** `vtda-simulator` (`simulator/src/simulator/cli.py`, `make stream`) takes every setting
 as an argument or an environment variable (`.env.example`), the argument winning: seed, fleet size, days, target
 (`stdout`, `file` or `kinesis`), output file, stream name, mode, start date (default: `start_date` of
-`stream.yaml`) and a message limit. The transport rates are read from `stream.yaml` only. In `batch` mode the
-messages are published as fast as they are made; in `paced` mode the messages of a fleet step are published
-when the wall time since the first published step reaches the simulated time between them, parked periods
-included, and standard output or the file is flushed after each step's messages. The exit code is 0 for a
-complete run, 2 for a refused setting or configuration (nothing is published) and 1 for a publication that
-fails during the run.
+`stream.yaml`), a message limit and the fault scenarios (section 6, default none): `--scenario NAME`, repeatable,
+or `SIM_SCENARIOS`, a comma-separated list; an empty name is refused, and any `--scenario` replaces the variable
+as a whole. The scenarios are loaded and resolved against the fleet with the seed before anything is published.
+The transport rates are read from `stream.yaml` only. In `batch` mode the messages are published as fast as they
+are made; in `paced` mode the messages of a fleet step are published when the wall time since the first
+published step reaches the simulated time between them, parked periods included, and standard output or the
+file is flushed after each step's messages. The exit code is 0 for a complete run, 2 for a refused setting or
+configuration (nothing is published) and 1 for a publication that fails during the run.
 
 ## 6. Fault models (FR-02)
 
@@ -216,15 +231,82 @@ Faults act at one of two levels, and the scenario file says which:
 - **sensor:** the measured value is replaced (stuck, offset, short) and a DTC is set, while the true physical
   state continues unchanged.
 
+A scenario is one file, `simulator/scenarios/<name>.yaml` (`simulator/src/simulator/scenarios.py`), loaded like
+the configuration files: a declared structure per scenario, unknown keys refused, and every parameter as
+`{value, unit, rationale}`. Its fields:
+
+- `name`, equal to the file stem; it selects the effect (the three scenarios above);
+- `level`, `physical` or `sensor`, which must match the effect;
+- `targets`: `{vehicles: [...]}`, or for `batch_defect` `{batch, probability, other_batches_probability}`;
+- `start` as `{day, time: "HH:MM"}`, simulated UTC with day 0 the start date (section 5), and an optional `end`
+  of the same form, after `start` (absent: until the end of the run);
+- `params`, and `expected_signature`, text for documentation only: the rules the scenario tests check live in
+  the tests.
+
+The committed `caliper_drag.yaml`:
+
 ```yaml
-# simulator/scenarios/caliper_drag.yaml
+# Fault scenario (docs/simulator-spec.md, section 6): a dragging brake caliper on one wheel.
 name: caliper_drag
 level: physical
-targets: { vehicles: [VAN-042] }        # or { batch: 2025-T3, probability: 0.6 }
-start: "08:00"
-params: { wheel: fl, drag_torque_nm: 40 }
-expected_signature: brake_disc_temp_est_fl rises above the other wheels at each braking
+targets:
+  vehicles:
+    - VAN-042
+start:
+  day: 0
+  time: "08:00"
+params:
+  wheel: fl
+  drag_torque:
+    value: 40
+    unit: Nm
+    rationale: >-
+      Residual torque of a caliper whose piston or slide pins stick, leaving the pads in light
+      contact with the disc. An order of magnitude chosen so the signature is clear while the van
+      still drives normally, not a measured value: on the 0.35 m tyre it is a resisting force of
+      114 N, about 14 % of the laden cruise resistance at 90 km/h (aerodynamic drag about 510 N
+      plus rolling resistance about 320 N), or 0.035 to 0.05 m/s2 of deceleration (laden to empty).
+expected_signature: >-
+  brake_disc_temp_est_fl rises above brake_disc_temp_est_fr whenever the van moves, and cools less
+  while it drives; the other wheels are unaffected.
 ```
+
+`batch_defect.yaml` has the same `params` and targets a production batch, with `probability` (0.6) and
+`other_batches_probability` (0.04) as parameters under `targets`.
+
+**Activation.** A fault is active from the first fleet step at or after `start` up to the step before `end`.
+A vehicle parked at `start` gets it from its next trip. Faults change no plan, route or schedule.
+
+**Caliper drag** (`caliper_drag`, `batch_defect`; `simulator/src/simulator/faults.py`). Params: `wheel` and
+`drag_torque`. While the wheel turns over a step (not on a step held at a stop or at rest at both ends), the
+drag is a resisting force `F_d = drag_torque / r`, with `r` the vehicle's drawn tyre radius. It enters the
+longitudinal force balance of its axle, so through the existing laws the traction rises and the friction brake
+force falls by `F_d`. It also adds `brake_energy_to_disc · F_d · step distance / DT` to that disc's heating power.
+The planner sets the acceleration, so the speed profile is unchanged except where the engine power limit binds:
+`F_d` counts against the power cap like the other resistances, and the van accelerates `F_d / m` (0.035 to
+0.05 m/s² for 40 N·m) less on those steps only, so the traction power never exceeds `engine_power_max`. The cap
+binds in normal driving: a laden van pulling away at 1.2 m/s² needs 91.9 kW at 20 m/s and 119.3 kW at 25 m/s,
+against 100 kW (`tests/unit/simulator/test_drive.py`). With the committed 40 N·m on the nominal 0.35 m tyre,
+`F_d` = 114 N, about 1.5 kW into the disc at 15 m/s, for a steady rise of 77 K above the other front disc
+(`tests/unit/simulator/test_thermal.py`). The rise grows with speed: 88 K at the 90 km/h cruise of the rural
+segments.
+
+**Coolant sensor short** (`coolant_sensor_short`). Param: `stuck_value` (140 °C, above any reading of the model
+and inside the catalogue range, on its grid). From activation, the emitted `coolant_temp` is exactly
+`stuck_value`, with no noise. The value is replaced after the sensor layer, whose noise draws are still consumed,
+so no other reading moves. The true coolant state, its laws and the parked cool-down are unchanged. The P0117
+monitor fails while the short is active (fault code status, below).
+
+**Targets and seeds.** For `batch_defect`, each vehicle takes one uniform draw in [0, 1) from its `SCENARIO`
+stream, indexed by the BLAKE2b key of the scenario name. The draw depends only on the root seed, the vehicle ID
+and the scenario name, so adding or removing another scenario or vehicle never changes it. A vehicle of the
+target batch is affected when its draw is below `probability`, any other vehicle when it is below
+`other_batches_probability`; the affected vehicles are a function of the seed only. Selected scenarios act on
+disjoint vehicles: a target vehicle or batch outside the fleet, a scenario selected twice, or a vehicle that
+two scenarios act on (checked after the batch draws) is refused. A combination accepted with
+one seed can therefore be refused with another; the error names the vehicle and the two scenarios. With seed 42
+the three committed scenarios act on disjoint vehicles over the 100-vehicle fleet
+(`tests/unit/simulator/test_scenarios.py`).
 
 Parameters of each scenario are tuned so its signature appears within the scenario window; the scenario
 test checks it does.
@@ -255,6 +337,26 @@ not currently failing).
 
 An operation cycle is one trip (ignition on to ignition off). Status changes are sent as event messages.
 Confirmation thresholds are simulator parameters, not values taken from any real vehicle.
+
+**Codes and the fault manager** (`simulator/src/simulator/diagnostics.py`). The codes are the `diagnostics`
+section of `simulator/catalogue.yaml`: per code `code`, `ecu`, `description` and `warning_indicator`. v1.0 has
+one, P0117 (`ecm`, engine coolant temperature sensor circuit low, warning lamp requested). Each code has a
+monitor, which reports at every step of a trip for every vehicle driving: P0117 fails while the coolant sensor
+short is active and passes otherwise. The fault manager keeps, per vehicle and code, a state carried across trips
+and days, and never resets it:
+
+- `test_failed` is the last report, kept between trips (not reset at ignition);
+- at the first failed report of a cycle, `failed_cycles` (cumulative, never decreases) grows by one, `pending` is
+  set, and `first_failed` takes the time of that report if it has none (never changed after);
+- `confirmed` is set at the report that brings `failed_cycles` to `confirmation_cycles`
+  (`simulator/config/diagnostics.yaml`, 2 trips). The failed cycles need not be consecutive, and `confirmed` is
+  never cleared in v1.0;
+- `warning_indicator` is `confirmed` for a code whose `warning_indicator` flag is set;
+- `pending` is cleared at the last step of a cycle without a failed report;
+- a code is reported from its first failed report for the rest of the run.
+
+A code failed in one cycle is therefore pending, not confirmed. Failed in N cycles, it is confirmed, with the
+warning when the flag is set, and a clean cycle clears only `pending`.
 
 ## 7. Verification (NFR-15)
 
@@ -323,6 +425,9 @@ Confirmation thresholds are simulator parameters, not values taken from any real
   saturate at the range bounds: a released brake (0 bar) reads 0 to 0.6 bar and a released accelerator 0 to
   0.6 %, exactly 0 in about 60 % of the samples; `brake_pedal_pressed` comes from the brake light switch on the
   true pressure, not from this reading.
+- A shorted coolant sensor (section 6) reads its stuck value exactly, with no noise: a real shorted circuit gives
+  a nearly constant voltage, so the noise of a working sensor does not apply. The jump happens within one step,
+  and the value is held until the short ends.
 - `accel_long` reads the derivative of the speed, `dv/dt`. A real accelerometer on a grade also reads the gravity
   component along the road, `g · sin(atan(grade))` (about 1 m/s² on a 10 % grade); the model leaves it out.
 - Brake pedal at stops: whenever the van is at rest (speed 0 at both ends of a step) outside a delivery stop,
@@ -389,6 +494,14 @@ Confirmation thresholds are simulator parameters, not values taken from any real
   bounds hold once the true rear rise exceeds 20 K, so the check evaluates the ratio only once the measured rise
   minus d does, above 21.25 K, where the widened bounds are [1.53, 2.01]; they narrow as the rise grows. The M3
   rules will derive their own.
+- Caliper drag (section 6) is a constant resisting force on one wheel while it turns. Not modelled:
+  - the pull to one side, since the single-track model is kinematic;
+  - a fault code, since the brake ECU has no monitor for drag;
+  - an estimate that stays blind to the drag: `brake_disc_temp_est_*` follows the model's disc temperature,
+    whereas a real estimator computed from braking energy would not see the drag.
+
+  The slip is computed per axle, so the drag slows both front wheel readings by the same axle slip, about
+  0.04 % for 40 N·m on a laden van, below the sensor noise.
 - `eps_temperature` reads the day's ambient (no EPS thermal model in v1.0); `eps_derating_active`,
   `brake_pad_wear_warning` and `brake_fluid_level_warning` are false and `sas_calibrated` true
   unless a scenario sets them.
@@ -416,6 +529,7 @@ Confirmation thresholds are simulator parameters, not values taken from any real
   at their bounds, the lowest margins are 2.13 (ABS), 1.86 (TCS) and 3.93 (ESC), checked from the
   configuration by a unit test (`van_model.yaml`, `ecu_slip_speed_min` and `esc_yaw_error_threshold`).
 - Fault codes carry a subset of the UDS status bits with a simple cycle-based debounce; UDS services, freeze
-  frames and DTC ageing are not simulated.
+  frames, DTC ageing and clearing are not simulated: `failed_cycles` never decreases and `confirmed` is never
+  cleared within a run.
 - Telemetry uses fixed 10 s aggregation windows plus event messages.
 - The simulator demonstrates an architecture and a diagnostic workflow, not a validated vehicle model.

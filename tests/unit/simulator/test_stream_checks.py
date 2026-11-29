@@ -313,6 +313,56 @@ def test_event_messages_are_skipped() -> None:
     assert checker.evaluated == {}
 
 
+P0117 = {
+    "code": "P0117",
+    "ecu": "ecm",
+    "test_failed": True,
+    "pending": True,
+    "confirmed": True,
+    "warning_indicator": True,
+    "failed_cycles": 2,
+    "first_failed": "2026-01-05T06:00:00.000Z",
+}
+
+
+def test_a_dtc_event_is_skipped() -> None:
+    checker = StreamChecker.from_repository()
+    event = {
+        "message_type": "event",
+        "vehicle_id": "VAN-001",
+        "seq": 0,
+        "window_start": "2026-01-05T06:00:00.000Z",
+        "window_s": 0.1,
+        "trigger": {"signal": "dtcs", "dtc": P0117},
+    }
+    assert checker.anomalies(event) == []
+    assert checker.evaluated == {}
+
+
+def test_fault_codes_are_not_judged(normal) -> None:
+    """No DTC rule in v1.0: the normal stream with a confirmed P0117 in every periodic message
+    and a DTC event before each one gives the anomalies (none) and evaluations of the stream
+    as it is."""
+    with_codes: list[dict] = []
+    for doc in normal:
+        changed = copy.deepcopy(doc)
+        changed["dtcs"] = [P0117]
+        event = {key: doc[key] for key in ("vehicle_id", "seq", "window_start")}
+        with_codes += [
+            {
+                **event,
+                "message_type": "event",
+                "window_s": 0.1,
+                "trigger": {"signal": "dtcs", "dtc": P0117},
+            },
+            changed,
+        ]
+    plain, coded = StreamChecker.from_repository(), StreamChecker.from_repository()
+    assert [a for doc in normal for a in plain.anomalies(doc)] == []
+    assert [a for doc in with_codes for a in coded.anomalies(doc)] == []
+    assert coded.evaluated == plain.evaluated
+
+
 # --- the checker fed by the stream ------------------------------------------------------------
 
 

@@ -105,6 +105,42 @@ def test_missing_structural_field_is_rejected(tmp_path: Path) -> None:
         load(tmp_path, doc)
 
 
+OPTIONAL_LAYOUT = Layout(
+    structural={("model", "id"): str, ("batches",): list, ("note",): str},
+    parameters=frozenset({"wheelbase", "ratios"}),
+    optional=frozenset({("note",)}),
+)
+
+
+def test_an_optional_structural_field_may_be_absent_or_present(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(document()))
+    assert ("note",) not in load_config(path, OPTIONAL_LAYOUT).structure
+    path.write_text(yaml.safe_dump(document(note="spare")))
+    assert load_config(path, OPTIONAL_LAYOUT).structure[("note",)] == "spare"
+
+
+def test_an_optional_structural_field_keeps_its_type(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(document(note=3)))
+    with pytest.raises(ConfigError, match="expected str"):
+        load_config(path, OPTIONAL_LAYOUT)
+
+
+def test_only_a_required_structural_field_is_reported_missing(tmp_path: Path) -> None:
+    doc = document()
+    del doc["batches"]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ConfigError, match=r"missing structural fields \['batches'\]"):
+        load_config(path, OPTIONAL_LAYOUT)
+
+
+def test_an_optional_path_must_be_structural() -> None:
+    with pytest.raises(ValueError, match="optional paths must be structural"):
+        Layout(structural={}, parameters=frozenset(), optional=frozenset({("note",)}))
+
+
 def test_repository_config_files_load() -> None:
     assert load_van_model().value("steering_wheel_lock") == 540
     assert load_sensors().value("noise_clip_sigma") == 3

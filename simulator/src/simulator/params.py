@@ -73,10 +73,17 @@ class Parameter:
 
 @dataclass(frozen=True)
 class Layout:
-    """What one configuration file may contain."""
+    """What one configuration file may contain. `optional` names structural paths that may be
+    absent (each must also be in `structural`, which gives its type when present)."""
 
     structural: Mapping[Path_, type | tuple[type, ...]]
     parameters: frozenset[str]
+    optional: frozenset[Path_] = frozenset()
+
+    def __post_init__(self) -> None:
+        stray = sorted(".".join(p) for p in self.optional - set(self.structural))
+        if stray:
+            raise ValueError(f"optional paths must be structural paths: {stray}")
 
 
 @dataclass(frozen=True)
@@ -110,7 +117,8 @@ def load_config(path: Path, layout: Layout) -> Config:
     structure: dict[Path_, Any] = {}
     found: dict[str, Parameter] = {}
     _walk(document, (), layout, structure, found, path.name)
-    missing_structure = sorted(".".join(p) for p in set(layout.structural) - set(structure))
+    required = set(layout.structural) - layout.optional
+    missing_structure = sorted(".".join(p) for p in required - set(structure))
     if missing_structure:
         raise ConfigError(f"{path.name}: missing structural fields {missing_structure}")
     missing = sorted(layout.parameters - set(found))

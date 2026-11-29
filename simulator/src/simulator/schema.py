@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from simulator.catalogue import Catalogue, Signal, load_catalogue
+from simulator.catalogue import Catalogue, Dtc, Signal, load_catalogue
 from simulator.constants import AGGREGATION_WINDOW, PHYSICS_DT
 from simulator.paths import schema_path
 
@@ -72,8 +72,96 @@ def numeric_stats_definition(signal: Signal) -> dict[str, Any]:
     }
 
 
+def dtc_definition(dtc: Dtc) -> dict[str, Any]:
+    """The status of one code (spec section 6, FR-18). Uniqueness and catalogue order of the
+    codes of a message are checked in code, not by the schema."""
+    flag = {"type": "boolean"}
+    return {
+        "type": "object",
+        "description": dtc.description,
+        "properties": {
+            "code": {"const": dtc.code},
+            "ecu": {"const": dtc.ecu},
+            "test_failed": {**flag, "description": "The last monitor report failed."},
+            "pending": {
+                **flag,
+                "description": "Failed in the current or previous operation cycle (one trip).",
+            },
+            "confirmed": {
+                **flag,
+                "description": "Failed in confirmation_cycles operation cycles; never cleared.",
+            },
+            "warning_indicator": {
+                **flag,
+                "description": "Confirmed, for a code that requests the warning lamp.",
+            },
+            "failed_cycles": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Operation cycles with a failed report, cumulative.",
+            },
+            "first_failed": {
+                "type": "string",
+                "pattern": TIMESTAMP_PATTERN,
+                "description": "Time of the first failed report in simulated time, ISO 8601 UTC.",
+            },
+        },
+        "required": [
+            "code",
+            "ecu",
+            "test_failed",
+            "pending",
+            "confirmed",
+            "warning_indicator",
+            "failed_cycles",
+            "first_failed",
+        ],
+        "additionalProperties": False,
+    }
+
+
+def dtcs_definition(catalogue: Catalogue) -> dict[str, Any]:
+    definition: dict[str, Any] = {
+        "type": "array",
+        "description": (
+            "Every code failed at least once, with its status after the window's last step, in "
+            "catalogue order; empty without codes (spec section 5)."
+        ),
+        "maxItems": len(catalogue.diagnostics),
+    }
+    if catalogue.diagnostics:  # an empty anyOf is not a valid schema
+        definition["items"] = {"anyOf": [{"$ref": f"#/$defs/dtc.{c}"} for c in catalogue.codes]}
+    return definition
+
+
+def trigger_definition(catalogue: Catalogue) -> dict[str, Any]:
+    edge = {
+        "type": "object",
+        "properties": {
+            "signal": {"enum": list(catalogue.event_names)},
+            "value": {"const": True},
+        },
+        "required": ["signal", "value"],
+        "additionalProperties": False,
+    }
+    if not catalogue.diagnostics:
+        return edge
+    dtc = {
+        "type": "object",
+        "properties": {
+            "signal": {"const": "dtcs"},
+            "dtc": {"anyOf": [{"$ref": f"#/$defs/dtc.{c}"} for c in catalogue.codes]},
+        },
+        "required": ["signal", "dtc"],
+        "additionalProperties": False,
+    }
+    return {"oneOf": [edge, dtc]}
+
+
 def build_schema(catalogue: Catalogue) -> dict[str, Any]:
     defs: dict[str, Any] = {}
+    for dtc in catalogue.diagnostics:
+        defs[f"dtc.{dtc.code}"] = dtc_definition(dtc)
     signal_properties: dict[str, Any] = {}
     for signal in catalogue.signals:
         if signal.is_number:
@@ -93,39 +181,29 @@ def build_schema(catalogue: Catalogue) -> dict[str, Any]:
             "maximum": WINDOW_S_MAX,
             "description": "Window length in seconds; below 10 for the last window of a trip.",
         },
-        body=(
-            "signals",
-            {
+        body={
+            "signals": {
                 "type": "object",
                 "properties": signal_properties,
                 "required": list(catalogue.names),
                 "additionalProperties": False,
             },
-        ),
+            "dtcs": dtcs_definition(catalogue),
+        },
     )
     defs["event_message"] = message_definition(
         catalogue,
         kind="event",
         description=(
-            "A rising edge of an event signal, sent at once (spec section 5); window_start is "
-            "the time of the sample where the signal is first true."
+            "A rising edge of an event signal, or a change of a fault code's status bits, sent at "
+            "once (spec section 5); window_start is the time of the sample where the signal is "
+            "first true or the status changes."
         ),
         window_s={
             "const": EVENT_WINDOW_S,
             "description": "The physics step the sample describes, in seconds.",
         },
-        body=(
-            "trigger",
-            {
-                "type": "object",
-                "properties": {
-                    "signal": {"enum": list(catalogue.event_names)},
-                    "value": {"const": True},
-                },
-                "required": ["signal", "value"],
-                "additionalProperties": False,
-            },
-        ),
+        body={"trigger": trigger_definition(catalogue)},
     )
     return {
         "$schema": DRAFT,
@@ -143,10 +221,10 @@ def message_definition(
     kind: str,
     description: str,
     window_s: dict[str, Any],
-    body: tuple[str, dict[str, Any]],
+    body: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """The envelope every message carries (spec section 5), then its body field."""
-    name, definition = body
+    """The envelope every message carries (spec section 5), then its body fields, all
+    required."""
     return {
         "type": "object",
         "description": description,
@@ -165,7 +243,7 @@ def message_definition(
                 "description": "Start of the window in simulated time, ISO 8601 UTC.",
             },
             "window_s": window_s,
-            name: definition,
+            **body,
         },
         "required": [
             "message_type",
@@ -174,7 +252,7 @@ def message_definition(
             "seq",
             "window_start",
             "window_s",
-            name,
+            *body,
         ],
         "additionalProperties": False,
     }

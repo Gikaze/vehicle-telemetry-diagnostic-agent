@@ -1,0 +1,23 @@
+# Fault scenario (docs/simulator-spec.md, section 6): a dragging brake caliper on one wheel.
+name: caliper_drag
+level: physical
+targets:
+  vehicles:
+    - VAN-042
+start:
+  day: 0
+  time: "08:00"
+params:
+  wheel: fl
+  drag_torque:
+    value: 40
+    unit: Nm
+    rationale: >-
+      Residual torque of a caliper whose piston or slide pins stick, leaving the pads in light
+      contact with the disc. An order of magnitude chosen so the signature is clear while the van
+      still drives normally, not a measured value: on the 0.35 m tyre it is a resisting force of
+      114 N, about 14 % of the laden cruise resistance at 90 km/h (aerodynamic drag about 510 N
+      plus rolling resistance about 320 N), or 0.035 to 0.05 m/s2 of deceleration (laden to empty).
+expected_signature: >-
+  brake_disc_temp_est_fl rises above brake_disc_temp_est_fr whenever the van moves, and cools less
+  while it drives; the other wheels are unaffected.

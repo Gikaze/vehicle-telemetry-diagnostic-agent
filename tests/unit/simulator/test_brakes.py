@@ -222,3 +222,39 @@ def test_driven_braking_respects_the_invariants(
             assert abs(stop.position - trace.position[k]) <= capture
             expected = StopKind.DELIVERY if trace.at_delivery[k] else StopKind.TRAFFIC
             assert stop.kind in (expected, StopKind.FINAL)
+
+
+def test_a_drag_heats_its_own_disc_with_its_work() -> None:
+    """A fault's resisting force at one wheel (caliper drag, spec section 6) adds
+    brake_energy_to_disc * F_d * step distance / DT to that disc only."""
+    p = params()
+    force, distance = np.array([1000.0]), np.array([1.5])
+    drag = np.array([[0.0, 0.0, 0.0, 0.0]])
+    drag[0, 0] = 40 / 0.35
+    free = disc_heating_power(force, distance, NO, p)
+    dragged = disc_heating_power(force, distance, NO, p, drag)
+    extra = dragged - free
+    assert extra[0, 0] == pytest.approx(0.9 * (40 / 0.35) * 1.5 / PHYSICS_DT, rel=1e-12)
+    assert np.all(extra[0, 1:] == 0)
+
+
+def test_a_drag_does_no_work_on_a_held_step() -> None:
+    p = params()
+    drag = np.array([[40 / 0.35, 0.0, 0.0, 0.0]])
+    held = disc_heating_power(np.array([2000.0]), np.array([0.006]), YES, p, drag)
+    assert np.all(held == 0)
+
+
+def test_no_drag_and_zero_drag_give_the_fault_free_power_bit_for_bit() -> None:
+    p = params()
+    force, distance = np.array([0.0, 800.0, 3000.0]), np.array([1.0, 2.0, 0.05])
+    held = np.array([False, False, True])
+    free = disc_heating_power(force, distance, held, p)
+    zero = disc_heating_power(force, distance, held, p, np.zeros((3, 4)))
+    assert free.tobytes() == zero.tobytes()
+
+
+@pytest.mark.parametrize("drag", [-1.0, np.nan])
+def test_a_negative_or_nan_drag_is_refused(drag: float) -> None:
+    with pytest.raises(ValueError, match="resisting force must be non-negative"):
+        disc_heating_power(ZERO, ZERO, NO, params(), np.full((1, 4), drag))

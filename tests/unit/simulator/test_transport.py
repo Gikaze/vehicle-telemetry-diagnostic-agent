@@ -32,7 +32,7 @@ RECORDS = 3000  # hand-made records of one vehicle: several draw blocks
 
 
 def record(vehicle_id: str, k: int, last_of_trip: bool = False) -> PeriodicRecord:
-    return PeriodicRecord(vehicle_id, k, 1, last_of_trip, (), ())
+    return PeriodicRecord(vehicle_id, k, 1, last_of_trip, (), (), ())
 
 
 def one_vehicle(count: int = RECORDS) -> list[PeriodicRecord]:

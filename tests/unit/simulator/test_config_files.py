@@ -10,6 +10,7 @@ from simulator.catalogue import catalogue
 from simulator.config_files import (
     NOISE_FREE,
     NOISY_SIGNALS,
+    load_diagnostics,
     load_plausibility,
     load_sensors,
     load_van_model,
@@ -231,3 +232,19 @@ def test_noise_sigmas_are_in_the_catalogue_units() -> None:
         for name in names:
             expected = "K" if signal(name).unit == "degC" else signal(name).unit
             assert unit == expected, (group, name)
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_confirmation_cycles_must_be_a_whole_number_of_at_least_one(
+    tmp_path: Path, value: object
+) -> None:
+    document = yaml.safe_load(config_path("diagnostics.yaml").read_text())
+    document["fault_manager"]["confirmation_cycles"]["value"] = value
+    path = tmp_path / "diagnostics.yaml"
+    path.write_text(yaml.safe_dump(document))
+    with pytest.raises(ConfigError):
+        load_diagnostics(path)
+
+
+def test_the_repository_diagnostics_file_loads() -> None:
+    assert load_diagnostics().value("confirmation_cycles") == 2

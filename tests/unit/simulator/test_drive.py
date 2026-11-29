@@ -315,3 +315,121 @@ def test_descent_needs_brakes_to_hold_speed() -> None:
         np.zeros(1), np.array([15.3]), np.array([-0.10]), np.array([3300.0]), 1.204, longitudinal
     )
     assert float(forces.brake[0] * 15.3) / 1000 == pytest.approx(21.3, abs=0.2)
+
+
+# A fault's resisting force (caliper drag, spec section 6). Expected values come from the force
+# laws written out here with the van_model.yaml values, not from the model functions.
+
+DRAG = 40 / 0.35  # N: the committed 40 Nm caliper drag on the nominal tyre
+
+
+def planner_on_ramp(speed: float, n: int = 1) -> SpeedPlanner:
+    """`n` vans at `speed` on a level pull-away ramp that started at their position (v_ref = v,
+    the feed-forward asks for pull_away_accel), no other term binding."""
+    _, profile, driver, _ = configs()
+    roads = [Road(7, f"VAN-00{i + 1}", 0, 0, profile) for i in range(n)]
+    planner = SpeedPlanner.for_trips(roads, [600.0] * n, driver)
+    planner.segment_speed[:] = 30.0
+    planner.segment_end[:] = np.inf
+    planner.grade[:] = 0.0
+    planner.curve_speed[:] = np.inf
+    planner.ramp_position[:], planner.ramp_speed[:] = 100.0, speed
+    planner.window_position[:] = np.inf
+    planner.window_speed[:] = np.inf
+    planner.next_stop_position[:] = np.inf
+    return planner
+
+
+def test_the_drag_enters_the_power_limit() -> None:
+    """A laden van at 22 m/s on the ramp is power-limited: with the drag, its acceleration is
+    (P / v - aerodynamic drag - rolling resistance - F_d) / m, so the traction power stays at
+    engine_power_max (the pedal demand never exceeds 1)."""
+    model, _, _, longitudinal = configs()
+    v, mass, density = 22.0, 3300.0, air_density(101300, 20.0)
+    power = model.si("engine_power_max")
+    aero = 0.5 * density * 1.3 * v**2
+    rolling = mass * 9.80665 * 0.010
+    free = (power / v - aero - rolling) / mass
+    assert free < 1.2  # the limit binds without the drag too (it caps pull_away_accel)
+    result = step(
+        planner_on_ramp(v),
+        np.array([100.0]),
+        np.array([v]),
+        np.array([mass]),
+        density,
+        longitudinal,
+        np.array([DRAG]),
+    )
+    expected = (power / v - aero - rolling - DRAG) / mass
+    assert result.accel[0] == pytest.approx(expected, rel=1e-9)
+    assert result.engine_force[0] * v == pytest.approx(power, rel=1e-9)
+    assert result.drag_force[0] == DRAG
+
+
+def test_no_drag_and_zero_drag_give_the_fault_free_step_bit_for_bit() -> None:
+    """drag None or 0 changes no bit of any output (the fault-free arithmetic is kept)."""
+    _, _, _, longitudinal = configs()
+    density = air_density(101300, 20.0)
+    steps = [
+        step(
+            planner_on_ramp(speed, 3),
+            np.full(3, 100.0),
+            np.full(3, speed),
+            np.array([2300.0, 2800.0, 3300.0]),
+            density,
+            longitudinal,
+            drag,
+        )
+        for speed, drag in [(15.0, None), (15.0, np.zeros(3))]
+    ]
+    for field in dataclasses.fields(steps[0]):
+        a, b = getattr(steps[0], field.name), getattr(steps[1], field.name)
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), field.name
+    assert np.all(steps[0].drag_force == 0)
+
+
+@given(
+    accel=st.floats(min_value=-3.0, max_value=2.0),
+    speed=st.floats(min_value=0.0, max_value=30.0),
+    grade=st.floats(min_value=-0.10, max_value=0.10),
+    mass=st.floats(min_value=2300.0, max_value=3300.0),
+    drag=st.floats(min_value=1.0, max_value=300.0),
+)
+def test_the_drag_shifts_the_force_split_by_itself(
+    accel: float, speed: float, grade: float, mass: float, drag: float
+) -> None:
+    """For the same acceleration, engine - brake grows by exactly F_d; the traction never falls
+    and the brake force never rises, and each moves by at most F_d."""
+    _, _, _, longitudinal = configs()
+    args = (np.array([accel]), np.array([speed]), np.array([grade]), np.array([mass]), 1.2)
+    free = split_forces(*args, longitudinal)
+    dragged = split_forces(*args, longitudinal, np.array([drag]))
+    scale = 1e-9 * (abs(free.required[0]) + drag + 1.0)
+    net = (dragged.engine[0] - dragged.brake[0]) - (free.engine[0] - free.brake[0])
+    assert net == pytest.approx(drag, abs=scale)
+    assert -scale <= dragged.engine[0] - free.engine[0] <= drag + scale
+    assert -scale <= free.brake[0] - dragged.brake[0] <= drag + scale
+
+
+@pytest.mark.parametrize("drag", [-1.0, np.nan])
+def test_a_negative_or_nan_drag_is_refused(drag: float) -> None:
+    _, _, _, longitudinal = configs()
+    with pytest.raises(ValueError, match="resisting force must be non-negative"):
+        split_forces(
+            np.zeros(1),
+            np.ones(1),
+            np.zeros(1),
+            np.full(1, 3000.0),
+            1.2,
+            longitudinal,
+            np.array([drag]),
+        )
+
+
+def test_subtracting_a_zero_drag_changes_no_bit() -> None:
+    """The fault-free arithmetic is kept by subtracting the drag on every vehicle: x - (+0.0) is
+    x bit for bit in IEEE 754, signed zero and extremes included (x + 0.0 would turn -0.0 into
+    +0.0)."""
+    x = np.array([-0.0, 0.0, 5e-324, -5e-324, 1.5, -2.0e300, np.inf, -np.inf])
+    assert (x - np.zeros_like(x)).tobytes() == x.tobytes()
+    assert (x + np.zeros_like(x)).tobytes() != x.tobytes()  # why addition is not used

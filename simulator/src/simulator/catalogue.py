@@ -76,10 +76,26 @@ class Signal:
 
 
 @dataclass(frozen=True)
+class Dtc:
+    """A diagnostic trouble code the simulator can set (spec section 6, FR-18)."""
+
+    code: str
+    ecu: str
+    description: str
+    warning_indicator: bool  # confirmedDTC requests the warning lamp
+
+
+@dataclass(frozen=True)
 class Catalogue:
     schema_version: int
     ecus: tuple[Ecu, ...]
     signals: tuple[Signal, ...]
+    diagnostics: tuple[Dtc, ...] = ()
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        """Diagnostic trouble codes, in catalogue order."""
+        return tuple(dtc.code for dtc in self.diagnostics)
 
     def signal(self, name: str) -> Signal:
         for signal in self.signals:
@@ -117,7 +133,45 @@ def load_catalogue(path: Path | None = None) -> Catalogue:
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         raise CatalogueError(f"duplicate signal names: {duplicates}")
-    return Catalogue(schema_version=document["schema_version"], ecus=ecus, signals=signals)
+    if "diagnostics" not in document or not isinstance(document["diagnostics"], list):
+        raise CatalogueError("the catalogue needs a diagnostics list (empty for no codes)")
+    diagnostics = tuple(_parse_dtc(entry, ecu_ids) for entry in document["diagnostics"])
+    codes = [dtc.code for dtc in diagnostics]
+    repeated = sorted({code for code in codes if codes.count(code) > 1})
+    if repeated:
+        raise CatalogueError(f"duplicate diagnostic codes: {repeated}")
+    return Catalogue(
+        schema_version=document["schema_version"],
+        ecus=ecus,
+        signals=signals,
+        diagnostics=diagnostics,
+    )
+
+
+DTC_FIELDS = ("code", "ecu", "description", "warning_indicator")
+
+
+def _parse_dtc(entry: Any, ecu_ids: set[str]) -> Dtc:
+    if not isinstance(entry, dict):
+        raise CatalogueError(f"a diagnostics entry must be a mapping: {entry!r}")
+    code = entry.get("code", "<no code>")
+    missing = [field for field in DTC_FIELDS if field not in entry]
+    unknown = sorted(set(entry) - set(DTC_FIELDS))
+    if missing or unknown:
+        raise CatalogueError(f"diagnostics {code}: missing fields {missing}, unknown {unknown}")
+    for field in ("code", "description"):
+        if not isinstance(entry[field], str) or not entry[field].strip():
+            raise CatalogueError(f"diagnostics {code}: {field} must be non-empty text")
+    if entry["ecu"] not in ecu_ids:
+        raise CatalogueError(f"diagnostics {code}: unknown ECU {entry['ecu']!r}")
+    if not isinstance(entry["warning_indicator"], bool):
+        raise CatalogueError(f"diagnostics {code}: warning_indicator must be true or false")
+    return Dtc(
+        code=entry["code"],
+        ecu=entry["ecu"],
+        description=entry["description"],
+        warning_indicator=entry["warning_indicator"],
+    )
 
 
 def _parse_signal(entry: dict[str, Any], ecu_ids: set[str]) -> Signal:

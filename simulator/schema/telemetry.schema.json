@@ -11,6 +11,55 @@
     }
   ],
   "$defs": {
+    "dtc.P0117": {
+      "type": "object",
+      "description": "Engine coolant temperature sensor circuit low",
+      "properties": {
+        "code": {
+          "const": "P0117"
+        },
+        "ecu": {
+          "const": "ecm"
+        },
+        "test_failed": {
+          "type": "boolean",
+          "description": "The last monitor report failed."
+        },
+        "pending": {
+          "type": "boolean",
+          "description": "Failed in the current or previous operation cycle (one trip)."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "Failed in confirmation_cycles operation cycles; never cleared."
+        },
+        "warning_indicator": {
+          "type": "boolean",
+          "description": "Confirmed, for a code that requests the warning lamp."
+        },
+        "failed_cycles": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Operation cycles with a failed report, cumulative."
+        },
+        "first_failed": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+          "description": "Time of the first failed report in simulated time, ISO 8601 UTC."
+        }
+      },
+      "required": [
+        "code",
+        "ecu",
+        "test_failed",
+        "pending",
+        "confirmed",
+        "warning_indicator",
+        "failed_cycles",
+        "first_failed"
+      ],
+      "additionalProperties": false
+    },
     "value.wheel_speed_fl": {
       "anyOf": [
         {
@@ -1440,6 +1489,18 @@
             "ambient_temp"
           ],
           "additionalProperties": false
+        },
+        "dtcs": {
+          "type": "array",
+          "description": "Every code failed at least once, with its status after the window's last step, in catalogue order; empty without codes (spec section 5).",
+          "maxItems": 1,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/dtc.P0117"
+              }
+            ]
+          }
         }
       },
       "required": [
@@ -1449,13 +1510,14 @@
         "seq",
         "window_start",
         "window_s",
-        "signals"
+        "signals",
+        "dtcs"
       ],
       "additionalProperties": false
     },
     "event_message": {
       "type": "object",
-      "description": "A rising edge of an event signal, sent at once (spec section 5); window_start is the time of the sample where the signal is first true.",
+      "description": "A rising edge of an event signal, or a change of a fault code's status bits, sent at once (spec section 5); window_start is the time of the sample where the signal is first true or the status changes.",
       "properties": {
         "message_type": {
           "const": "event"
@@ -1482,24 +1544,48 @@
           "description": "The physics step the sample describes, in seconds."
         },
         "trigger": {
-          "type": "object",
-          "properties": {
-            "signal": {
-              "enum": [
-                "abs_active",
-                "esc_active",
-                "tcs_active"
-              ]
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "signal": {
+                  "enum": [
+                    "abs_active",
+                    "esc_active",
+                    "tcs_active"
+                  ]
+                },
+                "value": {
+                  "const": true
+                }
+              },
+              "required": [
+                "signal",
+                "value"
+              ],
+              "additionalProperties": false
             },
-            "value": {
-              "const": true
+            {
+              "type": "object",
+              "properties": {
+                "signal": {
+                  "const": "dtcs"
+                },
+                "dtc": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/dtc.P0117"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "signal",
+                "dtc"
+              ],
+              "additionalProperties": false
             }
-          },
-          "required": [
-            "signal",
-            "value"
-          ],
-          "additionalProperties": false
+          ]
         }
       },
       "required": [
