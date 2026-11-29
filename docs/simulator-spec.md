@@ -165,10 +165,9 @@ is seen and `window_s` is 0.1, the physics step that sample describes (section 4
 UTC such as `2026-01-05T06:00:37.000Z`, never through float seconds (`simulator/src/simulator/clock.py`). A
 message is one compact JSON object (`simulator/src/simulator/serialise.py`): envelope keys in the order above,
 then `signals` (in catalogue order; `mean`, `min`, `max`, `last` or `last`, `count`) and `dtcs` (entry keys in
-the order above), or `trigger`; numbers as
-the shortest decimal that reads back to the same float, `window_s` from the whole number of steps (0.3, not
-0.30000000000000004); no NaN. The same seed gives the same bytes on the same machine and numpy build; the
-partition key of a message is its vehicle ID.
+the order above), or `trigger`; numbers as the shortest decimal that reads back to the same float, `window_s`
+from the whole number of steps (0.3, not 0.30000000000000004); no NaN. The same seed gives the same bytes on the
+same machine and numpy build; the partition key of a message is its vehicle ID.
 
 **Delivery realism.** The transport layer injects, at configurable rates: gaps (e.g. tunnels), duplicates and
 out-of-order delivery. The pipeline must ingest idempotently: a duplicate never creates a second measurement,
@@ -194,20 +193,21 @@ messages by `seq`.
 
 **Message identity.** `seq` restarts at 0 on every run. Within a run, a message is identified by `vehicle_id`,
 `message_type` and `window_start`, and an event also by `trigger.signal`, a DTC event also by `trigger.dtc.code`
-(several events can share a step).
-Nothing in the envelope tells two runs apart: two runs over the same start date, whatever their seeds, produce
-the same identities. How the M2 pipeline keeps runs apart for idempotent ingestion is left to M2. `seq` orders a
-vehicle's messages and shows gaps within a run.
+(several events can share a step). Nothing in the envelope tells two runs apart: two runs over the same start
+date, whatever their seeds, produce the same identities. How the M2 pipeline keeps runs apart for idempotent
+ingestion is left to M2. `seq` orders a vehicle's messages and shows gaps within a run.
 
 **Running the stream.** `vtda-simulator` (`simulator/src/simulator/cli.py`, `make stream`) takes every setting
 as an argument or an environment variable (`.env.example`), the argument winning: seed, fleet size, days, target
 (`stdout`, `file` or `kinesis`), output file, stream name, mode, start date (default: `start_date` of
-`stream.yaml`) and a message limit. The transport rates are read from `stream.yaml` only. In `batch` mode the
-messages are published as fast as they are made; in `paced` mode the messages of a fleet step are published
-when the wall time since the first published step reaches the simulated time between them, parked periods
-included, and standard output or the file is flushed after each step's messages. The exit code is 0 for a
-complete run, 2 for a refused setting or configuration (nothing is published) and 1 for a publication that
-fails during the run.
+`stream.yaml`), a message limit and the fault scenarios (section 6, default none): `--scenario NAME`, repeatable,
+or `SIM_SCENARIOS`, a comma-separated list; an empty name is refused, and any `--scenario` replaces the variable
+as a whole. The scenarios are loaded and resolved against the fleet with the seed before anything is published.
+The transport rates are read from `stream.yaml` only. In `batch` mode the messages are published as fast as they
+are made; in `paced` mode the messages of a fleet step are published when the wall time since the first
+published step reaches the simulated time between them, parked periods included, and standard output or the
+file is flushed after each step's messages. The exit code is 0 for a complete run, 2 for a refused setting or
+configuration (nothing is published) and 1 for a publication that fails during the run.
 
 ## 6. Fault models (FR-02)
 

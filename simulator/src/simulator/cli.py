@@ -13,6 +13,13 @@ like every other setting, is chosen by configuration with no code change.
     --mode          SIM_MODE            batch (batch, or paced: real time)
     --start-date    SIM_START_DATE      start_date of stream.yaml (YYYY-MM-DD)
     --max-messages  SIM_MAX_MESSAGES    none: stop after this many messages
+    --scenario      SIM_SCENARIOS       none: fault scenarios of scenarios/ (FR-02)
+
+--scenario is repeatable, and SIM_SCENARIOS is a comma-separated list; an empty name is refused.
+Given at least once, the arguments replace the variable as a whole. The scenarios are loaded and
+resolved against the fleet with the seed before the publisher is created, so an unknown name, a
+target vehicle or batch outside the fleet, a vehicle targeted by two scenarios or a scenario file
+refused at load exits 2 with nothing published (scenarios.py).
 
 The transport rates are read from stream.yaml only. The Kinesis target reads AWS_ENDPOINT_URL,
 AWS_REGION, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from the environment, and refuses any
@@ -52,6 +59,7 @@ from simulator.publishers import (
     StreamPublisher,
     kinesis_client,
 )
+from simulator.scenarios import load_scenarios
 from simulator.serialise import Serialiser
 from simulator.transport import TransportRates
 
@@ -119,6 +127,24 @@ class Settings:
     mode: str
     start_date: datetime.date | None  # None: start_date of stream.yaml
     max_messages: int | None
+    scenarios: tuple[str, ...]  # fault scenario names, in the order given; () for none
+
+
+SCENARIO_FLAG, SCENARIO_ENV = "--scenario", "SIM_SCENARIOS"
+
+
+def scenario_names(given: Sequence[str] | None, environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The selected scenario names: the arguments if any, else the comma-separated variable
+    (unset or empty: none). Raises ValueError, naming the source, for an empty name."""
+    if given is not None:
+        names, source = [name.strip() for name in given], SCENARIO_FLAG
+    elif environ.get(SCENARIO_ENV):
+        names, source = [name.strip() for name in environ[SCENARIO_ENV].split(",")], SCENARIO_ENV
+    else:
+        return ()
+    if not all(names):
+        raise ValueError(f"{source}: a scenario name is empty")
+    return tuple(names)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -129,6 +155,13 @@ def parser() -> argparse.ArgumentParser:
     )
     for name, option in OPTIONS.items():
         p.add_argument(option.flag, dest=name, metavar=option.env, help=option.help)
+    p.add_argument(
+        SCENARIO_FLAG,
+        dest="scenarios",
+        action="append",
+        metavar=SCENARIO_ENV,
+        help="fault scenario (repeatable; the variable is comma-separated)",
+    )
     return p
 
 
@@ -150,6 +183,10 @@ def settings(argv: Sequence[str], environ: Mapping[str, str]) -> Settings:
             values[name] = option.convert(given)
         except ValueError as error:
             p.error(f"{source}: {error}")
+    try:
+        values["scenarios"] = scenario_names(args.scenarios, environ)
+    except ValueError as error:
+        p.error(str(error))
     result = Settings(**values)
     if result.target == "file" and result.out is None:
         p.error("the file target needs --out or SIM_OUT_FILE")
@@ -188,7 +225,9 @@ def main(
     try:
         config = load_stream_config()
         clock = StepClock(run.start_date or start_date(config))
-        sim = FleetSimulation(run.seed, load_fleet(size=run.vehicles))
+        # Scenarios load and resolve here (ConfigError), before the publisher exists.
+        scenarios = load_scenarios(run.scenarios)
+        sim = FleetSimulation(run.seed, load_fleet(size=run.vehicles), scenarios=scenarios)
         out = publisher(run, environ, stdout, kinesis_factory)
     except (ConfigError, EndpointRefused, CredentialsMissing, ValueError, OSError) as error:
         print(f"vtda-simulator: error: {error}", file=sys.stderr)

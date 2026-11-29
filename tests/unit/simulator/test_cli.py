@@ -1,7 +1,9 @@
-"""FR-03: the command line. The target, like every setting, is chosen by configuration (argument
-or environment variable, the argument winning) with no code change; the Kinesis target reaches
-the publisher's guards; the start date comes from the argument, the environment or stream.yaml,
-and moves every window_start; --max-messages stops the run; paced mode waits, batch mode never.
+"""FR-03, FR-02: the command line. The target, like every setting, is chosen by configuration
+(argument or environment variable, the argument winning) with no code change; the Kinesis target
+reaches the publisher's guards; the start date comes from the argument, the environment or
+stream.yaml, and moves every window_start; --max-messages stops the run; paced mode waits, batch
+mode never. Fault scenarios are selected by --scenario or SIM_SCENARIOS, and a refused one exits
+2 before anything is published.
 
 Expected bytes come from the stream drivers with the settings the test names (seed, fleet size,
 start date), not from the command line. The environment passed to the command line is built by
@@ -19,6 +21,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 
 from simulator import stream
 from simulator.catalogue import catalogue
@@ -27,7 +30,7 @@ from simulator.clock import StepClock
 from simulator.fleet import load_fleet
 from simulator.fleet_state import FleetSimulation
 from simulator.params import config_path
-from simulator.paths import simulator_home
+from simulator.paths import schema_path, simulator_home
 from simulator.serialise import Payload, Serialiser
 from simulator.transport import TransportRates
 
@@ -195,6 +198,11 @@ def test_each_setting_from_argument_environment_or_default(
         (["--start-date", "2026-02-30"], {}, "--start-date"),
         (["--target", "file"], {}, "SIM_OUT_FILE"),
         ([], {"SIM_TARGET": "kinesis"}, "SIM_KINESIS_STREAM"),
+        (["--scenario", ""], {}, "--scenario"),
+        (["--scenario", "caliper_drag", "--scenario", " "], {}, "--scenario"),
+        ([], {"SIM_SCENARIOS": "caliper_drag,,coolant_sensor_short"}, "SIM_SCENARIOS"),
+        ([], {"SIM_SCENARIOS": "caliper_drag,"}, "SIM_SCENARIOS"),
+        ([], {"SIM_SCENARIOS": ","}, "SIM_SCENARIOS"),
     ],
 )
 def test_a_bad_setting_is_refused_by_name(argv, environ, named, capsys) -> None:
@@ -253,38 +261,46 @@ def window_dates(data: list[bytes]) -> set[str]:
     return {json.loads(line)["window_start"][:10] for line in data}
 
 
-def sim_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edits: dict[str, str]) -> None:
-    """SIM_HOME on a copy of the simulator data files, stream.yaml edited by `edits`: each regex
-    (one line, matched exactly once) replaced by its text."""
+def sim_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edits: dict[str, dict[str, str]]
+) -> None:
+    """SIM_HOME on a copy of the simulator data files, each file of `edits` (path relative to the
+    home) edited: each regex (matched exactly once) replaced by its text."""
     home = tmp_path / "sim-home"
     source = simulator_home()
     home.mkdir()
     shutil.copy(source / "catalogue.yaml", home / "catalogue.yaml")
-    shutil.copytree(source / "config", home / "config")
-    shutil.copytree(source / "schema", home / "schema")
-    path = home / "config" / "stream.yaml"
-    text = path.read_text()
-    for pattern, replacement in edits.items():
-        text, count = re.subn(pattern, replacement, text, flags=re.M)
-        assert count == 1, pattern
-    path.write_text(text)
+    for directory in ("config", "scenarios", "schema"):
+        shutil.copytree(source / directory, home / directory)
+    for name, changes in edits.items():
+        path = home / name
+        text = path.read_text()
+        for pattern, replacement in changes.items():
+            text, count = re.subn(pattern, replacement, text, flags=re.M)
+            assert count == 1, (name, pattern)
+        path.write_text(text)
     monkeypatch.setenv("SIM_HOME", str(home))
 
 
 @pytest.fixture
 def home_dated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> datetime.date:
     """SIM_HOME whose stream.yaml has another start date."""
-    sim_home(tmp_path, monkeypatch, {r'^start_date: "[0-9-]+"$': 'start_date: "2027-06-14"'})
+    sim_home(
+        tmp_path,
+        monkeypatch,
+        {"config/stream.yaml": {r'^start_date: "[0-9-]+"$': 'start_date: "2027-06-14"'}},
+    )
     return datetime.date(2027, 6, 14)
 
 
 def test_the_transport_rates_come_from_stream_yaml(tmp_path, monkeypatch) -> None:
     """Rates of 0.3 in a copied stream.yaml: the run carries the defects they draw."""
     rate = r"(^  {name}:\n    value: )0$"
+    names = ("gap_rate", "duplicate_rate", "reorder_rate")
     sim_home(
         tmp_path,
         monkeypatch,
-        {rate.format(name=n): r"\g<1>0.3" for n in ("gap_rate", "duplicate_rate", "reorder_rate")},
+        {"config/stream.yaml": {rate.format(name=n): r"\g<1>0.3" for n in names}},
     )
     code, out = run(["--vehicles", str(VANS), "--max-messages", "12"], {})
     assert code == 0
@@ -406,3 +422,112 @@ def test_max_messages_stops_the_run(count: int) -> None:
     code = main(["--vehicles", str(VANS), "--max-messages", str(count)], {}, out, Factory())
     assert code == 0
     assert lines(out.getvalue()) == expected(count=count)
+
+
+# --- fault scenarios (FR-02) -------------------------------------------------------------------
+
+
+def test_scenarios_from_arguments_environment_or_default() -> None:
+    """--scenario repeats and, given once, replaces SIM_SCENARIOS as a whole; the variable is a
+    comma-separated list; unset or empty: none."""
+    both = ("caliper_drag", "coolant_sensor_short")
+    env = {"SIM_SCENARIOS": "batch_defect"}
+    assert settings(["--scenario", both[0], "--scenario", both[1]], env).scenarios == both
+    assert settings(["--scenario", both[1]], env).scenarios == both[1:]
+    assert settings([], {"SIM_SCENARIOS": "caliper_drag,coolant_sensor_short"}).scenarios == both
+    assert settings([], {"SIM_SCENARIOS": " caliper_drag , coolant_sensor_short"}).scenarios == both
+    assert settings([], {"SIM_SCENARIOS": ""}).scenarios == ()
+    assert settings([], {}).scenarios == ()
+
+
+# The committed files with --vehicles 3 (VAN-001 to VAN-003, all of batch 2025-T1).
+REFUSED = [
+    (["--scenario", "no_such_scenario"], {}, "unknown scenario 'no_such_scenario'"),
+    ([], {"SIM_SCENARIOS": "no_such_scenario"}, "unknown scenario 'no_such_scenario'"),
+    (["--scenario", "coolant_sensor_short"], {}, "target vehicles not in the fleet: VAN-017"),
+    (["--scenario", "batch_defect"], {}, "target batch 2025-T3 has no vehicle in the fleet"),
+    (["--scenario", "caliper_drag"] * 2, {}, "selected more than once: caliper_drag"),
+]
+
+
+def refused_run(argv: list[str], environ: dict[str, str], path: Path, capsys) -> str:
+    """Exit 2 with nothing published: the output file never created, nothing on stdout. The
+    error text. The message limit bounds a run that is wrongly accepted."""
+    target = ["--vehicles", "3", "--max-messages", "1", "--target", "file", "--out", str(path)]
+    code, out = run(target + argv, environ)
+    assert (code, out) == (2, b"")
+    assert not path.exists()
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("argv", "environ", "message"), REFUSED)
+def test_a_refused_scenario_exits_2_before_any_message(
+    argv, environ, message, tmp_path, capsys
+) -> None:
+    assert message in refused_run(argv, environ, tmp_path / "out.jsonl", capsys)
+
+
+def test_two_scenarios_on_one_vehicle_exit_2(tmp_path, monkeypatch, capsys) -> None:
+    to_van_002 = {r"^    - VAN-0[0-9]{2}$": "    - VAN-002"}
+    sim_home(
+        tmp_path,
+        monkeypatch,
+        {
+            "scenarios/caliper_drag.yaml": to_van_002,
+            "scenarios/coolant_sensor_short.yaml": to_van_002,
+        },
+    )
+    argv = ["--scenario", "caliper_drag", "--scenario", "coolant_sensor_short"]
+    err = refused_run(argv, {}, tmp_path / "out.jsonl", capsys)
+    assert "VAN-002 is targeted by both caliper_drag and coolant_sensor_short" in err
+
+
+def test_a_scenario_ending_at_its_start_exits_2(tmp_path, monkeypatch, capsys) -> None:
+    end = '  time: "09:30"\nend:\n  day: 0\n  time: "09:30"'
+    sim_home(
+        tmp_path,
+        monkeypatch,
+        {"scenarios/coolant_sensor_short.yaml": {r'^  time: "09:30"$': end}},
+    )
+    err = refused_run(["--scenario", "coolant_sensor_short"], {}, tmp_path / "out.jsonl", capsys)
+    assert "end must be after start" in err
+
+
+@cache
+def committed_validator() -> Draft202012Validator:
+    return Draft202012Validator(json.loads(schema_path().read_text()))
+
+
+def test_a_selected_scenario_acts_on_its_target_only(tmp_path, monkeypatch) -> None:
+    """coolant_sensor_short moved to VAN-002 from 00:00 (a copied file), 2 vans: VAN-002 reads
+    the stuck 140 degC in every window and sends P0117 from its first step; VAN-001's messages
+    are those of the run without the scenario."""
+    sim_home(
+        tmp_path,
+        monkeypatch,
+        {
+            "scenarios/coolant_sensor_short.yaml": {
+                r"^    - VAN-017$": "    - VAN-002",
+                r'^  time: "09:30"$': '  time: "00:00"',
+            }
+        },
+    )
+    code, out = run(
+        ["--vehicles", "2", "--max-messages", "30"], {"SIM_SCENARIOS": "coolant_sensor_short"}
+    )
+    assert code == 0
+    docs = [json.loads(line) for line in lines(out)]
+    for doc in docs:
+        committed_validator().validate(doc)
+    target = [doc for doc in docs if doc["vehicle_id"] == "VAN-002"]
+    periodic = [doc for doc in target if doc["message_type"] == "periodic"]
+    assert target[0]["message_type"] == "event"
+    assert target[0]["trigger"]["dtc"]["code"] == "P0117"
+    assert target[0]["trigger"]["dtc"]["first_failed"] == target[0]["window_start"]
+    assert periodic
+    for doc in periodic:
+        assert doc["signals"]["coolant_temp"] == {"mean": 140, "min": 140, "max": 140, "last": 140}
+        assert [entry["code"] for entry in doc["dtcs"]] == ["P0117"]
+    other = [line for line in lines(out) if json.loads(line)["vehicle_id"] == "VAN-001"]
+    baseline = [line for line in expected(count=60) if json.loads(line)["vehicle_id"] == "VAN-001"]
+    assert other and other == baseline[: len(other)]
