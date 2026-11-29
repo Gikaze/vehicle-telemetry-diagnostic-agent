@@ -149,12 +149,41 @@ def test_dockerignore_is_an_allowlist_of_the_image_inputs() -> None:
         "simulator/src/",
         "simulator/catalogue.yaml",
         "simulator/config/",
+        "simulator/scenarios/",
         "simulator/schema/",
     }
     # The last matching rule wins: a re-exclusion before an exception would be overridden by it.
     for pattern in ("**/__pycache__", "**/*.pyc"):
         assert pattern in rules, f"{pattern} is not excluded"
         assert rules.index(pattern) > max(exceptions), f"{pattern} comes before an exception"
+
+
+def test_every_build_context_copy_is_allowed_and_an_image_input() -> None:
+    """Each COPY of the simulator image from the build context (not --from another stage) names
+    paths that a .dockerignore exception lets in and that IMAGE_INPUTS lists, so a data directory
+    added to the image without its allowlist entry, or without being an input `make image` checks
+    for uncommitted changes, is caught here rather than by a failing build."""
+    allowed = {
+        line.strip()[1:].rstrip("/")
+        for line in (ROOT / ".dockerignore").read_text().splitlines()
+        if line.strip().startswith("!")
+    }
+    makefile = (ROOT / "Makefile").read_text()
+    match = re.search(r"^IMAGE_INPUTS := ((?:.*\\\n)*.*)$", makefile, re.MULTILINE)
+    assert match, "IMAGE_INPUTS is not defined in the Makefile"
+    inputs = set(match[1].replace("\\\n", " ").split())
+    dockerfile = (ROOT / "simulator.Dockerfile").read_text()
+    copies = re.findall(r"^COPY\s+(?!--from)(.+)$", dockerfile, re.MULTILINE)
+    sources = {
+        source.rstrip("/")
+        for copy in copies
+        for source in copy.split()[:-1]
+        if not source.startswith("--")
+    }
+    assert "simulator/scenarios" in sources  # precondition: the scenario files are copied
+    for source in sorted(sources):
+        assert source in allowed, f"COPY {source}: no .dockerignore exception lets it in"
+        assert source in inputs, f"COPY {source}: not in IMAGE_INPUTS"
 
 
 @pytest.mark.parametrize(

@@ -19,7 +19,7 @@ SUMMARY ?=
 # make image: the files the simulator image is built from (the .dockerignore allowlist, the
 # Dockerfile and the allowlist itself), which must be committed so the revision label is true.
 IMAGE_INPUTS := simulator.Dockerfile .dockerignore pyproject.toml uv.lock simulator/pyproject.toml \
-	simulator/src simulator/catalogue.yaml simulator/config simulator/schema
+	simulator/src simulator/catalogue.yaml simulator/config simulator/scenarios simulator/schema
 
 help: ## Show available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'

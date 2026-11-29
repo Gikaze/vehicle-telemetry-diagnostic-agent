@@ -49,6 +49,7 @@ COPY --from=builder /app/.venv /app/.venv
 # Outside the source tree, paths.py finds the data files only through SIM_HOME.
 COPY simulator/catalogue.yaml /app/sim-home/catalogue.yaml
 COPY simulator/config /app/sim-home/config
+COPY simulator/scenarios /app/sim-home/scenarios
 COPY simulator/schema /app/sim-home/schema
 ENV SIM_HOME=/app/sim-home
 # /data is root-owned on purpose: --out needs a mounted directory, e.g.
