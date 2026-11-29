@@ -11,7 +11,7 @@ requirement → code → test traceability.
 | ID | Requirement | Acceptance criterion | Milestone | Status | Verified by |
 | --- | --- | --- | --- | --- | --- |
 | FR-01 | The simulator generates chassis-centred telemetry for a configurable fleet (braking, vehicle dynamics, steering, tyres, simplified powertrain, fault codes): physics at 10 Hz, aggregated periodic messages every 10 s (mean/min/max/last) plus immediate event messages. See `docs/simulator-spec.md` | 100 vehicles; every message validated against the generated schema; 10 s cadence respected (tests) | M1 | Verified | `tests/slow/test_fleet_run.py` (`make test-24h`), `tests/unit/simulator/test_aggregator.py` |
-| FR-02 | The simulator injects scripted, reproducible anomalies | Scenario selectable by configuration; fixed random seed yields identical data on every run | M1 | In progress | |
+| FR-02 | The simulator injects scripted, reproducible anomalies | Scenario selectable by configuration; fixed random seed yields identical data on every run | M1 | Verified | `tests/unit/simulator/test_cli.py`, `tests/unit/simulator/test_determinism.py`, `tests/unit/simulator/test_scenario_signatures.py` |
 | FR-03 | The simulator publishes to Kinesis locally and to IoT Core in the demo environment | Target selected by configuration, no code change | M1, M2, M7 | In progress | |
 | FR-04 | The pipeline ingests the Kinesis stream through a Lambda function | Integration test on LocalStack: published message is found in storage | M2 | Planned | |
 | FR-05 | Measurements are stored in DynamoDB keyed by vehicle and timestamp | Latest N measurements of one vehicle retrieved in a single query | M2 | Planned | |
@@ -27,7 +27,7 @@ requirement → code → test traceability.
 | FR-15 | The agent provides a fleet-wide view: anomaly counts and per-vehicle rates by type, vehicle model and production batch over a period, computed by the tool, not by the LLM | The "batch defect" scenario surfaces the affected batch; per-vehicle rates exact (unit test); the base-rate evaluation question is answered correctly | M5 | Planned | |
 | FR-16 | A YAML signal catalogue (name, unit, range, resolution, source ECU, invalid value) is the single source of truth for the telemetry schema | Schema generated from the catalogue; a test checks every emitted value against it | M1 | Verified | `tests/unit/simulator/test_schema.py`, `tests/unit/simulator/test_serialise.py`, `tests/unit/simulator/test_aggregator.py` |
 | FR-17 | Telemetry carries a per-vehicle sequence counter; the transport injects gaps, duplicates and out-of-order delivery; ingestion is idempotent | Duplicates never create a second measurement; gaps detectable from the counter (integration test) | M1, M2 | In progress | |
-| FR-18 | Each fault code carries a subset of the UDS DTC status bits (testFailed, pendingDTC, confirmedDTC, warningIndicatorRequested) with a cycle-based debounce, managed by a simulator fault manager; codes and status are stored by the pipeline and returned by the vehicle data tool; no UDS services are simulated | A fault present in one cycle is pending, not confirmed; present in N cycles it becomes confirmed (unit tests). Last item of M1; moves to v1.1 if M1 exceeds its time box | M1 | Planned | |
+| FR-18 | Each fault code carries a subset of the UDS DTC status bits (testFailed, pendingDTC, confirmedDTC, warningIndicatorRequested) with a cycle-based debounce, managed by a simulator fault manager; codes and status are stored by the pipeline and returned by the vehicle data tool; no UDS services are simulated | A fault present in one cycle is pending, not confirmed; present in N cycles it becomes confirmed (unit tests). Last item of M1; moves to v1.1 if M1 exceeds its time box | M1, M2, M5 | In progress | |
 | FR-19 | The pipeline handles processing errors without blocking the stream: partial batch failure reporting, capped retries, and a dead-letter queue (SQS) for records that keep failing | A malformed record ends in the dead-letter queue while the following records are processed (integration test on LocalStack; behaviour checked again in the AWS smoke test) | M2 | Planned | |
 | FR-20 | In demo mode, each vehicle authenticates to IoT Core with its own X.509 certificate; the IoT policy restricts each vehicle to its own client ID and its own topic; no shared key | Publishing on another vehicle's topic is rejected (demo test); private keys never committed | M7 | Planned | |
 
@@ -61,10 +61,22 @@ requirement → code → test traceability.
   (passed in run
   [45631793296](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/actions/runs/45631793296),
   2026-11-25, a manual run of the branch); the Simulator 24 h workflow runs the whole day weekly once on `main`.
-  Event messages are covered by unit tests (a normal stream sends none); fault codes come with FR-18.
-- **FR-02:** the seed part is in place: the same seed gives the same bytes on the same machine and numpy build,
-  with no claim across machines ([simulator spec](simulator-spec.md), section 5). Remaining: the scripted
-  anomaly scenarios, with the fault-scenario work (M1).
+  Event messages are covered by unit tests (a normal stream sends none). Fault codes are now carried: every
+  periodic message has `dtcs` (an empty list without codes) and a change of a code's status bits sends a DTC
+  event (FR-18); the fleet run test fails on any event or code in a run without a fault scenario. The day run
+  above predates `dtcs`.
+- **FR-02:** both parts of the criterion are tested. Selection: a scenario is chosen with `--scenario` or
+  `SIM_SCENARIOS`, and a refused selection exits before any message (`tests/unit/simulator/test_cli.py`).
+  Reproducibility: the same seed gives the same data, with and without a scenario
+  (`tests/unit/simulator/test_determinism.py`, `tests/unit/simulator/test_scenario_signatures.py`), on the same
+  machine and numpy build, with no claim across machines ([simulator spec](simulator-spec.md), section 5). Each
+  scenario's expected signature, and only that one, is checked on the emitted stream by the provisional stream
+  check (`test_scenario_signatures.py`); the FR-06 rules (M3) will judge them in the pipeline.
+- **FR-18:** the simulator side is done: the P0117 monitor, the fault manager with the cycle-based debounce
+  (pending at one failed cycle, confirmed with the warning at `confirmation_cycles`, a clean cycle clearing
+  pending only) and the four status bits in periodic and event messages
+  (`tests/unit/simulator/test_diagnostics.py`, `test_fleet_state.py`, `test_scenario_signatures.py`). Remaining: storage of codes and status by the pipeline
+  (M2) and their return by the vehicle data tool (M5).
 - **FR-03:** `vtda-simulator` selects stdout, a file or Kinesis by configuration, Kinesis against a local
   emulator only. Remaining: IoT Core, a minimal path in M2 for the AWS smoke test and the per-vehicle policy in
   M7 (FR-20).
