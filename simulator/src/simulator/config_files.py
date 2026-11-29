@@ -157,6 +157,9 @@ TRANSPORT_RATES = ("gap_rate", "duplicate_rate", "reorder_rate")
 STREAM_LAYOUT = Layout(structural={("start_date",): str}, parameters=frozenset(TRANSPORT_RATES))
 
 
+DIAGNOSTICS_LAYOUT = Layout(structural={}, parameters=frozenset({"confirmation_cycles"}))
+
+
 @cache
 def van_model() -> Config:
     """The repository's vehicle model, loaded and validated on first use (never at import)."""
@@ -171,6 +174,11 @@ def sensors() -> Config:
 @cache
 def plausibility() -> Config:
     return load_plausibility()
+
+
+@cache
+def diagnostics() -> Config:
+    return load_diagnostics()
 
 
 @cache
@@ -193,6 +201,15 @@ def load_van_model(path: Path | None = None) -> Config:
 def load_sensors(path: Path | None = None) -> Config:
     config = load_config(path or config_path("sensors.yaml"), SENSORS_LAYOUT)
     _check_noise(config)
+    return config
+
+
+def load_diagnostics(path: Path | None = None) -> Config:
+    """diagnostics.yaml; confirmation_cycles a whole number of trips, at least 1."""
+    config = load_config(path or config_path("diagnostics.yaml"), DIAGNOSTICS_LAYOUT)
+    cycles = config.value("confirmation_cycles")
+    if not (isinstance(cycles, int) and cycles >= 1):
+        raise ConfigError("diagnostics.yaml: confirmation_cycles must be a whole number >= 1")
     return config
 
 

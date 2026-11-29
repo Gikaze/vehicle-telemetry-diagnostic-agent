@@ -19,6 +19,7 @@ from simulator import stream
 from simulator.aggregator import Aggregator, EventRecord, PeriodicRecord
 from simulator.catalogue import Signal, catalogue, to_raw
 from simulator.constants import AGGREGATION_WINDOW, PHYSICS_DT
+from simulator.diagnostics import FaultManager
 from simulator.fleet import load_fleet
 from simulator.fleet_state import FleetSample, FleetSimulation
 
@@ -271,6 +272,8 @@ def make_sample(
         vehicle_ids=tuple(f"VAN-{i + 1:03d}" for i in range(n)),
         true=None,  # type: ignore[arg-type]  # the aggregator never reads true states
         measured=measured,
+        dtc=FaultManager(n, catalogue().diagnostics, 2).status(),  # no code ever failed
+        dtc_changed=np.zeros((n, len(catalogue().diagnostics)), dtype=bool),
     )
 
 

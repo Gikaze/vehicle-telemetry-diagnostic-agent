@@ -268,12 +268,19 @@ drag is a resisting force `F_d = drag_torque / r`, with `r` the vehicle's drawn 
 longitudinal force balance of its axle, so through the existing laws the traction rises and the friction brake
 force falls by `F_d`. It also adds `brake_energy_to_disc · F_d · step distance / DT` to that disc's heating power.
 The planner sets the acceleration, so the speed profile is unchanged except where the engine power limit binds:
-`F_d` counts against the power cap like the other resistances, and the van accelerates
-`F_d / m` (0.035 to 0.05 m/s² for 40 N·m) less on those steps only, so the traction power never exceeds
-`engine_power_max`. The cap binds in normal driving: a laden van pulling away at 1.2 m/s² needs 91.9 kW at
-20 m/s and 119.3 kW at 25 m/s, against 100 kW (`tests/unit/simulator/test_drive.py`). With the committed 40 N·m on the nominal 0.35 m tyre, `F_d` = 114 N, about 1.5 kW into the
-disc at 15 m/s, for a steady rise of 77 K above the other front disc (`tests/unit/simulator/test_thermal.py`).
-The rise grows with speed: 88 K at the 90 km/h cruise of the rural segments.
+`F_d` counts against the power cap like the other resistances, and the van accelerates `F_d / m` (0.035 to
+0.05 m/s² for 40 N·m) less on those steps only, so the traction power never exceeds `engine_power_max`. The cap
+binds in normal driving: a laden van pulling away at 1.2 m/s² needs 91.9 kW at 20 m/s and 119.3 kW at 25 m/s,
+against 100 kW (`tests/unit/simulator/test_drive.py`). With the committed 40 N·m on the nominal 0.35 m tyre,
+`F_d` = 114 N, about 1.5 kW into the disc at 15 m/s, for a steady rise of 77 K above the other front disc
+(`tests/unit/simulator/test_thermal.py`). The rise grows with speed: 88 K at the 90 km/h cruise of the rural
+segments.
+
+**Coolant sensor short** (`coolant_sensor_short`). Param: `stuck_value` (140 °C, above any reading of the model
+and inside the catalogue range, on its grid). From activation, the emitted `coolant_temp` is exactly
+`stuck_value`, with no noise. The value is replaced after the sensor layer, whose noise draws are still consumed,
+so no other reading moves. The true coolant state, its laws and the parked cool-down are unchanged. The P0117
+monitor fails while the short is active (fault code status, below).
 
 **Targets and seeds.** For `batch_defect`, each vehicle takes one uniform draw in [0, 1) from its `SCENARIO`
 stream, indexed by the BLAKE2b key of the scenario name. The draw depends only on the root seed, the vehicle ID
@@ -315,6 +322,26 @@ not currently failing).
 
 An operation cycle is one trip (ignition on to ignition off). Status changes are sent as event messages.
 Confirmation thresholds are simulator parameters, not values taken from any real vehicle.
+
+**Codes and the fault manager** (`simulator/src/simulator/diagnostics.py`). The codes are the `diagnostics`
+section of `simulator/catalogue.yaml`: per code `code`, `ecu`, `description` and `warning_indicator`. v1.0 has
+one, P0117 (`ecm`, engine coolant temperature sensor circuit low, warning lamp requested). Each code has a
+monitor, which reports at every step of a trip for every vehicle driving: P0117 fails while the coolant sensor
+short is active and passes otherwise. The fault manager keeps, per vehicle and code, a state carried across trips
+and days, and never resets it:
+
+- `test_failed` is the last report, kept between trips (not reset at ignition);
+- at the first failed report of a cycle, `failed_cycles` (cumulative, never decreases) grows by one, `pending` is
+  set, and `first_failed` takes the time of that report if it has none (never changed after);
+- `confirmed` is set at the report that brings `failed_cycles` to `confirmation_cycles`
+  (`simulator/config/diagnostics.yaml`, 2 trips). The failed cycles need not be consecutive, and `confirmed` is
+  never cleared in v1.0;
+- `warning_indicator` is `confirmed` for a code whose `warning_indicator` flag is set;
+- `pending` is cleared at the last step of a cycle without a failed report;
+- a code is reported from its first failed report for the rest of the run.
+
+A code failed in one cycle is therefore pending, not confirmed. Failed in N cycles, it is confirmed, with the
+warning when the flag is set, and a clean cycle clears only `pending`.
 
 ## 7. Verification (NFR-15)
 
@@ -383,6 +410,9 @@ Confirmation thresholds are simulator parameters, not values taken from any real
   saturate at the range bounds: a released brake (0 bar) reads 0 to 0.6 bar and a released accelerator 0 to
   0.6 %, exactly 0 in about 60 % of the samples; `brake_pedal_pressed` comes from the brake light switch on the
   true pressure, not from this reading.
+- A shorted coolant sensor (section 6) reads its stuck value exactly, with no noise: a real shorted circuit gives
+  a nearly constant voltage, so the noise of a working sensor does not apply. The jump happens within one step,
+  and the value is held until the short ends.
 - `accel_long` reads the derivative of the speed, `dv/dt`. A real accelerometer on a grade also reads the gravity
   component along the road, `g · sin(atan(grade))` (about 1 m/s² on a 10 % grade); the model leaves it out.
 - Brake pedal at stops: whenever the van is at rest (speed 0 at both ends of a step) outside a delivery stop,
@@ -484,6 +514,7 @@ Confirmation thresholds are simulator parameters, not values taken from any real
   at their bounds, the lowest margins are 2.13 (ABS), 1.86 (TCS) and 3.93 (ESC), checked from the
   configuration by a unit test (`van_model.yaml`, `ecu_slip_speed_min` and `esc_yaw_error_threshold`).
 - Fault codes carry a subset of the UDS status bits with a simple cycle-based debounce; UDS services, freeze
-  frames and DTC ageing are not simulated.
+  frames, DTC ageing and clearing are not simulated: `failed_cycles` never decreases and `confirmed` is never
+  cleared within a run.
 - Telemetry uses fixed 10 s aggregation windows plus event messages.
 - The simulator demonstrates an architecture and a diagnostic workflow, not a validated vehicle model.

@@ -1,0 +1,14 @@
+# Fault manager of the simulator (spec section 6, FR-18): the cycle-based debounce of the DTC status
+# bits. Every parameter is {value, unit, rationale}. These are simulator parameters, not values
+# taken from any real vehicle.
+
+fault_manager:
+  confirmation_cycles:
+    value: 2
+    unit: trips
+    rationale: >-
+      Number of operation cycles (trips, ignition on to ignition off) with at least one failed
+      report after which a code is confirmed (confirmedDTC). The failed cycles need not be
+      consecutive and are never forgotten (no ageing in v1.0). Two cycles is the smallest value
+      that separates a new fault (pending, one cycle) from a confirmed one, as the spec's
+      default.

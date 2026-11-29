@@ -9,6 +9,14 @@ Physical faults change a model input and their symptoms emerge through the vehic
   turns (model/drive.py, Step.drag_force), on the longitudinal force balance of its axle
   (axle_drag) and on the heating power of its disc (wheel_drag).
 
+Sensor faults replace a measured value after the sensor layer, while the true state and its laws
+continue unchanged:
+
+- coolant sensor short (coolant_sensor_short): while active, the emitted coolant_temp is exactly
+  the scenario's stuck_value (no noise); the noise draws are still consumed, so no other reading
+  moves. coolant_short(k) gives the slots whose short is active at fleet step k, which the P0117
+  monitor reads (diagnostics.py).
+
 A fault is active on the steps [start_step, end_step) of its scenario (D3).
 """
 
@@ -17,7 +25,7 @@ from collections.abc import Mapping
 import numpy as np
 
 from simulator.fleet import WHEELS
-from simulator.scenarios import CaliperDrag, Scenario
+from simulator.scenarios import CaliperDrag, CoolantShort, Scenario
 
 NEVER = np.iinfo(np.int64).max
 FRONT = (WHEELS.index("fl"), WHEELS.index("fr"))
@@ -33,6 +41,8 @@ class FaultOverlay:
         n = len(vehicle_ids)
         self.drag_force = np.zeros(n)  # N, F_d of a slot with a caliper drag, else 0
         self.drag_wheel = np.full(n, -1)  # index in WHEELS, -1 for none
+        self.shorted = np.zeros(n, dtype=bool)  # a coolant sensor short
+        self.stuck_coolant = np.zeros(n)  # degC, the shorted reading
         self.start = np.full(n, NEVER, dtype=np.int64)
         self.end = np.full(n, NEVER, dtype=np.int64)
         for i, vehicle_id in enumerate(vehicle_ids):
@@ -44,7 +54,11 @@ class FaultOverlay:
             if isinstance(scenario.effect, CaliperDrag):
                 self.drag_wheel[i] = WHEELS.index(scenario.effect.wheel)
                 self.drag_force[i] = scenario.effect.drag_torque / radius[i]
+            elif isinstance(scenario.effect, CoolantShort):
+                self.shorted[i] = True
+                self.stuck_coolant[i] = scenario.effect.stuck_value
         self.has_drag = bool(np.any(self.drag_wheel >= 0))
+        self.has_short = bool(self.shorted.any())
 
     def active(self, step: int) -> np.ndarray:
         """Slots whose fault is active at fleet step `step`."""
@@ -56,6 +70,17 @@ class FaultOverlay:
         if not self.has_drag:
             return None
         return np.where(self.active(step) & (self.drag_wheel >= 0), self.drag_force, 0.0)
+
+    def coolant_short(self, step: int) -> np.ndarray:
+        """Slots whose coolant sensor short is active at fleet step `step`."""
+        return self.shorted & self.active(step)
+
+    def measured_coolant(self, measured: np.ndarray, step: int) -> np.ndarray:
+        """The emitted coolant_temp, degC: the stuck value where the short is active, the
+        sensor layer's reading elsewhere (the same array when no slot has a short)."""
+        if not self.has_short:
+            return measured
+        return np.where(self.coolant_short(step), self.stuck_coolant, measured)
 
     def axle_drag(self, acted: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(front, rear) resisting force per slot, N, of the drag that acted over the step."""

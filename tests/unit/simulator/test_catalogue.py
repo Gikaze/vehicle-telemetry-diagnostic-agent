@@ -18,19 +18,14 @@ from simulator.catalogue import (
     on_grid,
     quantise,
 )
+from simulator.diagnostics import STATUS_BITS
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = ROOT / "docs" / "simulator-spec.md"
 
-# Rows of the spec section 3 table that are deliberately not catalogue signals, keyed by the
-# first name in the row. The whole row is excluded, including the names it lists after it.
-EXCLUDED_FROM_SIGNALS = {
-    # Diagnostic trouble codes (code + status bits test_failed, pending, confirmed,
-    # warning_indicator) are not signals: they enter catalogue.yaml as a separate `diagnostics`
-    # section, and the schema as `dtcs[]`, in the fault-scenario PR (M1 PR 4,
-    # feat/m1-fault-scenarios).
-    "dtcs[]": "fault-scenario PR (M1 PR 4)",
-}
+# The spec section 3 row of the diagnostic trouble codes: `dtcs[]` and the status bits it lists
+# are not signals; the codes are the catalogue's `diagnostics` section, the bits their status.
+DIAGNOSTICS_ROW = "dtcs[]"
 
 
 def _signals(numeric: bool) -> list[Signal]:
@@ -77,14 +72,21 @@ def _expand(token: str) -> list[str]:
 
 
 def test_every_spec_signal_is_in_the_catalogue() -> None:
-    """Spec section 3 and the catalogue list the same signals, apart from the named exclusions."""
+    """Spec section 3 and the catalogue list the same signals, apart from the diagnostics row."""
     rows = spec_section_3_rows()
-    excluded_rows = [row for row in rows if row[0] in EXCLUDED_FROM_SIGNALS]
-    assert {row[0] for row in excluded_rows} == set(EXCLUDED_FROM_SIGNALS), (
-        "an exclusion no longer appears in the spec"
-    )
-    expected = {name for row in rows if row[0] not in EXCLUDED_FROM_SIGNALS for name in row}
+    assert [row[0] for row in rows].count(DIAGNOSTICS_ROW) == 1
+    expected = {name for row in rows if row[0] != DIAGNOSTICS_ROW for name in row}
     assert set(catalogue().names) == expected
+
+
+def test_the_spec_diagnostics_row_lists_the_status_bits_of_the_fault_manager() -> None:
+    """The spec's `dtcs[]` row names the four status bits the fault manager keeps and the
+    messages carry (FR-18), and the catalogue has a diagnostics section."""
+    row = next(row for row in spec_section_3_rows() if row[0] == DIAGNOSTICS_ROW)
+    assert tuple(row[1:]) == STATUS_BITS
+    assert catalogue().codes == ("P0117",)
+    assert catalogue().diagnostics[0].ecu == "ecm"
+    assert catalogue().diagnostics[0].warning_indicator is True
 
 
 def _number_entry(**overrides: object) -> dict[str, object]:
@@ -146,6 +148,7 @@ def test_loader_rejects_malformed_entries(
         "schema_version": 1,
         "ecus": [{"id": "ecm", "description": "e"}],
         "signals": entries,
+        "diagnostics": [],
     }
     path.write_text(yaml.safe_dump(document))
     with pytest.raises(CatalogueError, match=message):
@@ -158,11 +161,69 @@ def test_loader_accepts_the_minimal_entries(tmp_path: Path) -> None:
         "schema_version": 1,
         "ecus": [{"id": "ecm", "description": "e"}],
         "signals": [_number_entry(), _boolean_entry(name="y")],
+        "diagnostics": [],
     }
     path.write_text(yaml.safe_dump(document))
     loaded = load_catalogue(path)
     assert loaded.names == ("x", "y")
     assert loaded.event_names == ()
+    assert loaded.codes == ()
+
+
+def _dtc_entry(**overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "code": "P0117",
+        "ecu": "ecm",
+        "description": "d",
+        "warning_indicator": True,
+    }
+    entry.update(overrides)
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("diagnostics", "message"),
+    [
+        (None, "needs a diagnostics list"),
+        ({"code": "P0117"}, "needs a diagnostics list"),
+        (["P0117"], "must be a mapping"),
+        ([_without(_dtc_entry(), "ecu")], "missing fields"),
+        ([_dtc_entry(colour="red")], "unknown"),
+        ([_dtc_entry(code="")], "code must be non-empty text"),
+        ([_dtc_entry(description=7)], "description must be non-empty text"),
+        ([_dtc_entry(ecu="gearbox")], "unknown ECU"),
+        ([_dtc_entry(warning_indicator="yes")], "warning_indicator must be true or false"),
+        ([_dtc_entry(), _dtc_entry()], "duplicate diagnostic codes"),
+    ],
+)
+def test_loader_rejects_malformed_diagnostics(
+    tmp_path: Path, diagnostics: object, message: str
+) -> None:
+    path = tmp_path / "catalogue.yaml"
+    document: dict[str, object] = {
+        "schema_version": 1,
+        "ecus": [{"id": "ecm", "description": "e"}],
+        "signals": [_number_entry()],
+    }
+    if diagnostics is not None:
+        document["diagnostics"] = diagnostics
+    path.write_text(yaml.safe_dump(document))
+    with pytest.raises(CatalogueError, match=message):
+        load_catalogue(path)
+
+
+def test_loader_reads_the_codes_in_order(tmp_path: Path) -> None:
+    path = tmp_path / "catalogue.yaml"
+    document = {
+        "schema_version": 1,
+        "ecus": [{"id": "ecm", "description": "e"}],
+        "signals": [_number_entry()],
+        "diagnostics": [_dtc_entry(code="P0118", warning_indicator=False), _dtc_entry()],
+    }
+    path.write_text(yaml.safe_dump(document))
+    loaded = load_catalogue(path)
+    assert loaded.codes == ("P0118", "P0117")
+    assert [d.warning_indicator for d in loaded.diagnostics] == [False, True]
 
 
 def test_event_is_read_on_booleans(tmp_path: Path) -> None:
@@ -176,6 +237,7 @@ def test_event_is_read_on_booleans(tmp_path: Path) -> None:
             _boolean_entry(name="c"),
             _boolean_entry(name="d", event=True),
         ],
+        "diagnostics": [],
     }
     path.write_text(yaml.safe_dump(document))
     assert load_catalogue(path).event_names == ("a", "d")

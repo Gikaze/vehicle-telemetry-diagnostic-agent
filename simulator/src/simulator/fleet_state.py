@@ -30,13 +30,17 @@ Per step, for the slots with a trip in progress (an ended slot keeps its state):
     7. gear from the carried gear at v_k, engine speed
     8. sample of the temperatures, tyre pressures and odometer at t_k, then their updates (the
        drag's work heats its disc)
-    9. sensor layer on the true values, then the brake ECU on the encoded measured wheel speeds,
+    9. sensor layer on the true values, then the sensor faults active at k (a shorted coolant
+       sensor reads its stuck value), then the brake ECU on the encoded measured wheel speeds,
        yaw rate and steering angle with the brake switch (reference speed, ABS, TCS, ESC)
-   10. the sample; slots whose trip ended record their ignition off and schedule the next trip
+   10. the monitors report on the slots with a trip in progress, the fault manager updates the
+       DTC status (diagnostics.py; a cycle starts in 1 and ends with the trip); the sample;
+       slots whose trip ended record their ignition off and schedule the next trip
 
 Measured values are in catalogue units, in catalogue order; booleans are numpy bool arrays.
 Signals not modelled in v1.0 hold their nominal value (STATIC); eps_temperature reads the day's
-ambient (no EPS thermal model). dtcs come with the fault overlay.
+ambient (no EPS thermal model). Each sample carries the DTC status of every code after its step
+(`dtc`) and which codes had a status bit change in that step (`dtc_changed`).
 """
 
 import math
@@ -46,8 +50,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from simulator.catalogue import Catalogue, catalogue
-from simulator.config_files import sensors, van_model
+from simulator.config_files import diagnostics, sensors, van_model
 from simulator.constants import PHYSICS_DT, SECONDS_PER_DAY
+from simulator.diagnostics import DtcStatus, FaultManager, confirmation_cycles, monitors_for
 from simulator.faults import FaultOverlay
 from simulator.fleet import Vehicle, draw_vehicle_parameters, fleet_config
 from simulator.model import drive, ecu
@@ -180,6 +185,8 @@ class FleetSample:
     vehicle_ids: tuple[str, ...]
     true: TrueState
     measured: dict[str, np.ndarray]  # catalogue units and order; only `active` slots are emitted
+    dtc: DtcStatus  # (n, codes), codes in catalogue order, after the step
+    dtc_changed: np.ndarray  # (n, codes) bool: one of the four status bits changed in the step
 
 
 def plan_from_duty(root_seed: int, vehicle_id: str, day: int) -> DayPlan:
@@ -220,6 +227,9 @@ class FleetSimulation:
         self.faults = FaultOverlay(
             self.vehicle_ids, resolve(scenarios, vehicles, root_seed), self.radius
         )
+        codes = self.catalogue.diagnostics
+        self.monitors = monitors_for(codes)
+        self.dtc = FaultManager(n, codes, confirmation_cycles(diagnostics()))
         self.planner = SpeedPlanner(n, self.p.driver)
         self.tracker = CurveTracker(n)
         self.noise = SensorNoise(n, self.p.sensors)
@@ -301,6 +311,7 @@ class FleetSimulation:
             self.s[i], self.v[i] = 0.0, 0.0
             self.next_start[i] = np.iinfo(np.int64).max
             mask[i] = True
+        self.dtc.start_cycle(mask)
         self.tracker.update(self.s, mask)
         self.kappa = np.where(mask, self.tracker.curvature(self.s), self.kappa)
 
@@ -392,11 +403,19 @@ class FleetSimulation:
             odometer=odometer,
             ambient=ambient,
         )
-        # 9. Sensor layer, then the brake ECU on measured signals.
-        measured = self._measure(true, self.noise.draw(active))
-        # 10. Carry the position and speed; record ignition off and schedule the next trip.
+        # 9. Sensor layer and sensor faults, then the brake ECU on measured signals.
+        measured = self._measure(true, self.noise.draw(active), k)
+        # 10. Monitors and fault manager; carry the position and speed; record ignition off and
+        # schedule the next trip.
         self.s, self.v, self.kappa = result.next_position, v_next, kappa_next
         ended = active & self.planner.ended
+        before = self.dtc.bits()
+        failed = np.zeros((self.n, len(self.monitors)), dtype=bool)
+        for j, monitor in enumerate(self.monitors):
+            failed[:, j] = monitor(self.faults, k)
+        self.dtc.report(active, failed, k)
+        self.dtc.end_cycle(ended)
+        changed = np.any(self.dtc.bits() != before, axis=-1)
         for i in np.flatnonzero(ended):
             self.off_time[i] = (k + 1) * PHYSICS_DT
             plan, trip = self.plans[i], int(self.next_trip[i])
@@ -411,9 +430,11 @@ class FleetSimulation:
             vehicle_ids=self.vehicle_ids,
             true=true,
             measured=measured,
+            dtc=self.dtc.status(),
+            dtc_changed=changed,
         )
 
-    def _measure(self, true: TrueState, z: np.ndarray) -> dict[str, np.ndarray]:
+    def _measure(self, true: TrueState, z: np.ndarray, k: int) -> dict[str, np.ndarray]:
         p, steer = self.p, true.steering
         values = {
             **{name: true.wheel_speeds[:, j] for j, name in enumerate(WHEEL_SPEEDS)},
@@ -436,6 +457,8 @@ class FleetSimulation:
             "eps_temperature": np.full(self.n, true.ambient.temperature),
         }
         measured = measure(values, z, p.sensors)
+        # Sensor faults after the sensor layer: the true state is unchanged.
+        measured["coolant_temp"] = self.faults.measured_coolant(measured["coolant_temp"], k)
         signals = p.sensors.signals
         # Brake ECU on the encoded measured signals, back in SI.
         wheels = np.stack(

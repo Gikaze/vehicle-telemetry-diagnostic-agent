@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 
 import numpy as np
 import pytest
+import yaml
 from driven import TEMPERATURE_ATOL, lateral_tolerance, short_plans
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -20,6 +21,7 @@ from simulator.fleet_state import STATIC, FleetSample, FleetSimulation, PlanDay
 from simulator.model import ecu
 from simulator.model.powertrain import select_gear
 from simulator.model.thermal import coolant_target_temperature, disc_cooling_tau
+from simulator.paths import scenarios_dir
 from simulator.profile.day_plan import DayPlan
 from simulator.profile_config import trip_overrun_bound
 from simulator.scenarios import VehicleTargets, load_scenario
@@ -714,3 +716,145 @@ def test_the_drag_acts_on_the_axle_of_its_wheel(mid_trip: FaultRun) -> None:
         np.testing.assert_allclose(trip.true(lambda t: t.slip_rear), rear, rtol=1e-12, atol=1e-15)
         dragged += int(np.sum(drag > 0))
     assert dragged > 0
+
+
+# Coolant sensor short (spec section 6) and P0117 (FR-18) through the fleet loop: VAN-002's sensor
+# shorts at the same step as the caliper drag above (run `shorted`), or for 30 s only
+# (run `short_ended`), against the same fleet without the scenario (run `baseline`).
+
+SHORT_FOR = 300  # steps: 30 s
+
+
+def short_on_target(start: int, end: int | None = None):
+    return dataclasses.replace(
+        load_scenario("coolant_sensor_short"),
+        targets=VehicleTargets(("VAN-002",)),
+        start_step=start,
+        end_step=end,
+    )
+
+
+def stuck_value() -> float:
+    """The committed stuck_value, read from the file."""
+    document = yaml.safe_load((scenarios_dir() / "coolant_sensor_short.yaml").read_text())
+    return float(document["params"]["stuck_value"]["value"])
+
+
+@pytest.fixture(scope="module")
+def shorted(mid_trip: FaultRun) -> FaultRun:
+    scenarios = (short_on_target(mid_trip.start),)
+    return FaultRun(
+        drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS, scenarios=scenarios), mid_trip.start
+    )
+
+
+@pytest.fixture(scope="module")
+def short_ended(mid_trip: FaultRun) -> FaultRun:
+    scenarios = (short_on_target(mid_trip.start, mid_trip.start + SHORT_FOR),)
+    return FaultRun(
+        drive_fleet(CALIPER_SEED, 2, CALIPER_PLANS, scenarios=scenarios), mid_trip.start
+    )
+
+
+def target_rows(run: Run) -> dict[int, FleetSample]:
+    return {sample.step: sample for sample in run.samples if sample.active[TARGET]}
+
+
+def p0117(sample: FleetSample, slot: int = TARGET) -> tuple:
+    """(test_failed, pending, confirmed, warning_indicator, failed_cycles, first_failed, present,
+    changed) of P0117, the catalogue's only code, for `slot` after the sample's step."""
+    d = sample.dtc
+    return (
+        bool(d.test_failed[slot, 0]),
+        bool(d.pending[slot, 0]),
+        bool(d.confirmed[slot, 0]),
+        bool(d.warning_indicator[slot, 0]),
+        int(d.failed_cycles[slot, 0]),
+        int(d.first_failed[slot, 0]),
+        bool(d.present[slot, 0]),
+        bool(sample.dtc_changed[slot, 0]),
+    )
+
+
+CLEAN = (False, False, False, False, 0, -1, False, False)
+
+
+def test_a_shorted_sensor_reads_its_stuck_value_and_nothing_else_moves(
+    baseline: Run, shorted: FaultRun
+) -> None:
+    """D7: from the start step, the emitted coolant_temp is exactly the stuck value; before it,
+    the reading of the run without the fault. Every true value and every other measured signal of
+    VAN-002 are bit-identical to that run (the noise draws are not shifted), and VAN-001 is
+    bit-identical."""
+    assert slot_rows(shorted.run, 0) == slot_rows(baseline, 0)
+    free, faulted = target_rows(baseline), target_rows(shorted.run)
+    assert free.keys() == faulted.keys()
+    stuck = stuck_value()
+    after = 0
+    for step, sample in faulted.items():
+        reference = free[step]
+        coolant = sample.measured["coolant_temp"][TARGET]
+        if step >= shorted.start:
+            assert coolant == stuck
+            after += 1
+        else:
+            assert coolant == reference.measured["coolant_temp"][TARGET]
+        assert sample_bytes(sample.true) == sample_bytes(reference.true)
+        for name, value in sample.measured.items():
+            if name != "coolant_temp":
+                assert value[TARGET] == reference.measured[name][TARGET], (step, name)
+    assert after > 0 and len(faulted) > after
+    # The true coolant stays in the regulated range, far below the stuck reading.
+    assert max(s.true.coolant_temp[TARGET] for s in faulted.values()) < stuck - 40
+
+
+def test_p0117_is_pending_at_the_short_and_confirmed_on_the_next_trip(shorted: FaultRun) -> None:
+    """FR-18 through the fleet loop: failed and pending (one failed cycle) from the start step,
+    confirmed with the warning at the first step of the next trip (the second failed cycle), and
+    carried while parked; VAN-001 never has the code."""
+    second = int(shorted.run.trips[TARGET][1].steps[0])
+    start = shorted.start
+    for sample in shorted.run.samples:
+        k = sample.step
+        if k < start:
+            expected = CLEAN
+        elif k < second:
+            expected = (True, True, False, False, 1, start, True, k == start)
+        else:
+            expected = (True, True, True, True, 2, start, True, k == second)
+        assert p0117(sample) == expected, k
+        assert p0117(sample, 0) == CLEAN, k
+
+
+def test_a_short_that_ends_clears_test_failed_then_pending(
+    baseline: Run, short_ended: FaultRun
+) -> None:
+    """The short acts on [start, start + 30 s), inside trip 0. test_failed clears at the first
+    passed report; pending stays through trip 0 (it failed), and is cleared at the last step of
+    trip 1, a cycle without a failed report; never confirmed. After the end the reading is the
+    sensor's again."""
+    first, second = short_ended.run.trips[TARGET]
+    start, end = short_ended.start, short_ended.start + SHORT_FOR
+    assert first.steps[0] < start < end <= first.steps[-1]
+    last = int(second.steps[-1])
+    free = target_rows(baseline)
+    for sample in short_ended.run.samples:
+        k = sample.step
+        if k < start:
+            expected = CLEAN
+        elif k < end:
+            expected = (True, True, False, False, 1, start, True, k == start)
+        elif k < last:
+            expected = (False, True, False, False, 1, start, True, k == end)
+        else:
+            expected = (False, False, False, False, 1, start, True, k == last)
+        assert p0117(sample) == expected, k
+        if sample.active[TARGET] and k >= end:
+            reading = sample.measured["coolant_temp"][TARGET]
+            assert reading == free[k].measured["coolant_temp"][TARGET]
+
+
+def test_loop_invariants_with_a_coolant_short(shorted: FaultRun) -> None:
+    """The loop invariants hold; the coolant band and rate are not loop invariants (they are
+    checked on the true state by test_thermal.py and on the stream by plausibility.py)."""
+    check_invariants(shorted.run)
