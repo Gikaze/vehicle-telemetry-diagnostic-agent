@@ -55,16 +55,15 @@ requirement → code → test traceability.
 
 - **FR-01:** the 100-vehicle run (`tests/slow/test_fleet_run.py`) validates every delivered message against the
   committed schema, generated from the catalogue (FR-16), and the 10 s cadence is checked per vehicle by
-  `tests/unit/simulator/test_aggregator.py` (the schema also bounds `window_s` to 10 s). Full day run locally
-  with `make test-24h` on 2026-11-25: 100 vehicles, one full simulated day, no invalid message, no anomaly, no
-  tracked changes. In CI, the Simulator fleet run job runs the same test cut at 09:00 on every pull request
-  (passed in run
+  `tests/unit/simulator/test_aggregator.py` (the schema also bounds `window_s` to 10 s). In CI, the Simulator
+  fleet run job runs the same test cut at 09:00 on every pull request (passed in run
   [45631793296](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/actions/runs/45631793296),
   2026-11-25, a manual run of the branch); the Simulator 24 h workflow runs the whole day weekly once on `main`.
   Event messages are covered by unit tests (a normal stream sends none). Fault codes are now carried: every
   periodic message has `dtcs` (an empty list without codes) and a change of a code's status bits sends a DTC
-  event (FR-18); the fleet run test fails on any event or code in a run without a fault scenario. The day run
-  above predates `dtcs`.
+  event (FR-18); the fleet run test fails on any event or code in a run without a fault scenario. Full day run
+  locally with `make test-24h` on 2026-11-29: 100 vehicles, one full simulated day, every message with `dtcs`,
+  no invalid message, no anomaly, no tracked changes.
 - **FR-02:** both parts of the criterion are tested. Selection: a scenario is chosen with `--scenario` or
   `SIM_SCENARIOS`, and a refused selection exits before any message (`tests/unit/simulator/test_cli.py`).
   Reproducibility: the same seed gives the same data, with and without a scenario
@@ -75,8 +74,8 @@ requirement → code → test traceability.
 - **FR-18:** the simulator side is done: the P0117 monitor, the fault manager with the cycle-based debounce
   (pending at one failed cycle, confirmed with the warning at `confirmation_cycles`, a clean cycle clearing
   pending only) and the four status bits in periodic and event messages
-  (`tests/unit/simulator/test_diagnostics.py`, `test_fleet_state.py`, `test_scenario_signatures.py`). Remaining: storage of codes and status by the pipeline
-  (M2) and their return by the vehicle data tool (M5).
+  (`tests/unit/simulator/test_diagnostics.py`, `test_fleet_state.py`, `test_scenario_signatures.py`).
+  Remaining: storage of codes and status by the pipeline (M2) and their return by the vehicle data tool (M5).
 - **FR-03:** `vtda-simulator` selects stdout, a file or Kinesis by configuration, Kinesis against a local
   emulator only. Remaining: IoT Core, a minimal path in M2 for the AWS smoke test and the per-vehicle policy in
   M7 (FR-20).
@@ -101,7 +100,7 @@ requirement → code → test traceability.
   `docs/assets/m1-vehicle-day.png` (seed 42, VAN-001, `make vehicle-day`) reviewed on 2 November 2026 by the
   author, chassis engineering background: no model change; one open item,
   [#8](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/issues/8) (v2). 100 vehicles × 24 simulated
-  hours with zero anomalies: `make test-24h`, 2026-11-25 (see FR-01). Zero anomalies is the
+  hours with zero anomalies: `make test-24h`, 2026-11-29 (see FR-01). Zero anomalies is the
   provisional definition of `simulator/plausibility.py`; the FR-06 rules (M3) replace it.
 
 ## Open questions
