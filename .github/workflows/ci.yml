@@ -19,7 +19,7 @@ concurrency:
 
 # Same versions as the local toolchain (docs/SETUP.md), pinned for NFR-07.
 env:
-  UV_VERSION: "0.12.23"
+  UV_VERSION: "0.13.9"
   PRE_COMMIT_VERSION: "4.6.2"
   TERRAFORM_VERSION: "1.16.5"
 

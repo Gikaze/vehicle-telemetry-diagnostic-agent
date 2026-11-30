@@ -29,14 +29,15 @@ In Docker Desktop: **Settings → General → Use the WSL 2 based engine**, then
 uv, pre-commit and Terraform are pinned (NFR-07). These versions must stay in sync with the `env` block of
 `.github/workflows/ci.yml`; change both together. The uv version is also in the `env` block of
 `.github/workflows/simulator-24h.yml` and in the uv image tag of `simulator.Dockerfile`: a unit test
-(`tests/unit/test_repository_foundations.py`) fails when the four disagree.
+(`tests/unit/test_repository_foundations.py`) fails when the four disagree, or when the `uv_build` bound of
+`simulator/pyproject.toml` does not start at that version and stop before its next minor release.
 
 ```bash
 # Base tools
 sudo apt update && sudo apt install -y curl unzip build-essential gh
 
 # uv (Python toolchain; project environments stay per repository)
-curl -LsSf https://astral.sh/uv/0.12.23/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh
 source $HOME/.local/bin/env
 
 # AWS CLI v2 (official installer; the Ubuntu apt package is outdated)

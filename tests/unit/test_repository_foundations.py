@@ -99,6 +99,22 @@ def test_uv_version_agrees_everywhere() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", versions["ci.yml"]), versions
 
 
+def test_uv_build_bound_follows_the_uv_version() -> None:
+    """NFR-07: the simulator's build backend requirement starts at the pinned uv and stops before
+    its next minor release, so the uv that builds the package satisfies it with the backend bundled
+    in its executable (uv docs, "Bundled build backend"). The expected bound comes from
+    UV_VERSION."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    uv_version = workflow["env"]["UV_VERSION"]
+    major, minor, _ = (int(part) for part in uv_version.split("."))
+    build = tomllib.loads((ROOT / "simulator/pyproject.toml").read_text())["build-system"]
+    assert build["build-backend"] == "uv_build"
+    expected = f"uv_build>={uv_version},<{major}.{minor + 1}"
+    assert build["requires"] == [expected], (
+        f"build-system requires {build['requires']}, expected {expected}"
+    )
+
+
 def test_actions_are_pinned_to_one_commit_everywhere() -> None:
     """NFR-07: every action in both workflows is pinned to a full commit SHA, the same one wherever
     it is used."""
