@@ -1,6 +1,6 @@
 [project]
 name = "vtda-simulator"
-version = "0.1.0"
+version = "0.2.0"
 description = "Chassis-focused fleet telemetry simulator for fictional Nordwind vans (docs/simulator-spec.md)."
 license = "MIT"
 requires-python = ">=3.12,<3.13"
