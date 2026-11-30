@@ -533,7 +533,7 @@ wheels = [
 
 [[package]]
 name = "vehicle-telemetry-diagnostic-agent"
-version = "0.1.0"
+version = "0.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "vtda-simulator" },
@@ -564,7 +564,7 @@ dev = [
 
 [[package]]
 name = "vtda-simulator"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "simulator" }
 dependencies = [
     { name = "boto3" },
