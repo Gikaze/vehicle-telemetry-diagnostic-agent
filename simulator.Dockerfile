@@ -3,7 +3,7 @@
 # pinned. The build context is the repository root, filtered by the .dockerignore allowlist.
 
 # CPython is managed by uv; .python-version pins only the minor version (3.12).
-ARG PYTHON_VERSION=3.12.15
+ARG PYTHON_VERSION=3.12.16
 
 FROM ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
 
