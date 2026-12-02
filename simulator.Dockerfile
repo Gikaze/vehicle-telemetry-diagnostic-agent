@@ -3,9 +3,9 @@
 # pinned. The build context is the repository root, filtered by the .dockerignore allowlist.
 
 # CPython is managed by uv; .python-version pins only the minor version (3.12).
-ARG PYTHON_VERSION=3.12.15
+ARG PYTHON_VERSION=3.12.16
 
-FROM ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS builder
 ARG PYTHON_VERSION
@@ -43,7 +43,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable \
         --package vtda-simulator --python "${PYTHON_VERSION}"
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app/.venv /app/.venv
 # Outside the source tree, paths.py finds the data files only through SIM_HOME.

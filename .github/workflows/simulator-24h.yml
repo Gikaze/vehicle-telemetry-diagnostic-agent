@@ -19,7 +19,7 @@ concurrency:
 
 # Same uv version as ci.yml and the local toolchain (docs/SETUP.md), pinned for NFR-07.
 env:
-  UV_VERSION: "0.12.23"
+  UV_VERSION: "0.13.9"
 
 jobs:
   fleet-day:
