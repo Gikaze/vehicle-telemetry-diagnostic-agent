@@ -8,6 +8,14 @@ COMPOSE_FILE := compose.yaml
 # without writing the lstk configuration. Update the tag deliberately, never to `latest`.
 LOCALSTACK_IMAGE := localstack/localstack-pro:2026.9.1
 
+# make up: the environment applied after LocalStack starts, and the endpoint and region given to
+# `lstk terraform`. lstk 1.3.0 writes a provider override whose region (default us-east-1) and
+# endpoint (127.0.0.1 or localhost.localstack.cloud) replace the provider's own; never use
+# localhost.localstack.cloud here (CLAUDE.md).
+LOCAL_ENV := infra/envs/local
+LOCALSTACK_ENDPOINT := http://localhost:4566
+LOCALSTACK_REGION := eu-central-1
+
 .PHONY: help setup lint test test-int test-24h up down schema vehicle-day stream image
 
 # make test-24h: fleet size and cut of the fleet run (UNTIL=HH:MM stops day 0 there; empty: 24 h),
@@ -74,9 +82,12 @@ test-int: ## Run integration tests against LocalStack (requires lstk running)
 	if [ $$status -eq 5 ]; then echo "No integration tests collected yet."; exit 0; fi; \
 	exit $$status
 
-up: ## Start LocalStack and local services
+up: ## Start LocalStack and local services, then apply infra/envs/local (lstk terraform)
 	lstk start --non-interactive --type aws --image $(LOCALSTACK_IMAGE)
 	@if [ -f $(COMPOSE_FILE) ]; then docker compose -f $(COMPOSE_FILE) up -d; fi
+	lstk terraform --non-interactive -chdir=$(LOCAL_ENV) init -input=false -lockfile=readonly
+	lstk --endpoint-url $(LOCALSTACK_ENDPOINT) terraform --non-interactive -chdir=$(LOCAL_ENV) \
+		--region $(LOCALSTACK_REGION) apply -input=false -auto-approve
 
 down: ## Stop local services and LocalStack
 	@if [ -f $(COMPOSE_FILE) ]; then docker compose -f $(COMPOSE_FILE) down; fi
