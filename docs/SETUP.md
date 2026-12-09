@@ -93,6 +93,30 @@ After this first login, start and stop LocalStack with `make up` and `make down`
 image `LOCALSTACK_IMAGE` from the `Makefile` (NFR-07) through `lstk start --image`, which does not change your
 lstk configuration; a bare `lstk` or `lstk start` uses the tag from that configuration (`latest` by default).
 
+### Local infrastructure (`make up`)
+
+Once LocalStack has started, `make up` applies the Terraform environment `infra/envs/local` through
+`lstk terraform`, in two steps:
+
+1. `init` with the committed lock file read-only (`-lockfile=readonly`): it installs the pinned AWS provider
+   and fails if the pin in `infra/envs/local/versions.tf` disagrees with `.terraform.lock.hcl`.
+2. `apply`, with the endpoint and region given to lstk from the `Makefile` variables `LOCALSTACK_ENDPOINT`
+   (`http://localhost:4566`) and `LOCALSTACK_REGION` (`eu-central-1`). It creates the Kinesis stream
+   `vtda-telemetry`.
+
+The Terraform state stays in `infra/envs/local`. It is local, git-ignored and disposable: `make down` stops
+LocalStack and the stream goes with it. The next `make up` sees in its refresh that the stream was deleted
+outside Terraform, and creates it again. A second `make up` while LocalStack runs changes nothing.
+
+**Changing the provider pin.** Edit the exact `version` of `hashicorp/aws` in `infra/envs/local/versions.tf`,
+then update the lock file and commit both files together:
+
+```bash
+terraform -chdir=infra/envs/local init -upgrade -input=false
+```
+
+Until the lock file is updated, the read-only `init` of `make up` and of the CI Lint job fails.
+
 ## 5. Verification
 
 ```bash
@@ -119,6 +143,10 @@ make test       # unit tests with coverage
 No linter needs a manual install: ruff comes from `uv.lock`, gitleaks and hadolint are installed by pre-commit,
 and tflint runs from a pinned container image. **Docker Desktop must be running to commit Terraform files**
 (the tflint hook); `terraform fmt` uses the local Terraform.
+
+The tflint hook enables the AWS ruleset pinned in `.tflint.hcl`. Its first run downloads that plugin into
+`.tflint.d/` at the root of the repository (git-ignored), so it needs network access once. Later runs find
+the plugin there and download nothing.
 
 ## 7. Simulator image
 
@@ -171,3 +199,4 @@ The choices behind the image (base image, interpreter, scan policy) are recorded
 | `localhost.localstack.cloud` does not resolve | Router DNS rebind protection | Use `http://localhost:4566` and S3 path-style addressing |
 | `lstk` auth "not confirmed" | A key was pressed before approving in the browser | Rerun `lstk`, approve first, then press a key |
 | Profiles in different regions | Defaults written by tools | Align on `eu-central-1` |
+| `make up`: lstk "refusing to overwrite existing file …/localstack_providers_override.tf" | A previous `lstk terraform` run was killed before it could remove its generated provider override | Delete `infra/envs/local/localstack_providers_override.tf` (git-ignored), then rerun `make up` |

@@ -95,7 +95,10 @@ requirement → code → test traceability.
   Actions (commit SHAs) and CI tool versions. Pinned in M1: the LocalStack image used by `make up`
   (`localstack/localstack-pro:2026.9.1`) and the `lstk` CLI (1.3.0, release checksum verified in
   `docs/SETUP.md`), then the simulator image's base images, uv and CPython patch release (`simulator.Dockerfile`)
-  and the Trivy image in CI. Remaining: Terraform and providers (M2).
+  and the Trivy image in CI. Pinned in M2: Terraform `= 1.16.5` (`required_version` of `infra/envs/local`;
+  CI and `docs/SETUP.md` agree, unit test), `hashicorp/aws` `= 6.74.0` with the committed
+  `infra/envs/local/.terraform.lock.hcl` (read-only init in `make up` and CI), and the tflint AWS ruleset
+  0.50.0. Remaining: the `aws-demo` environment and its lock file (M2).
 - **NFR-15:** property-based invariant tests (Hypothesis) in `tests/unit/simulator/`. Vehicle-day plot
   `docs/assets/m1-vehicle-day.png` (seed 42, VAN-001, `make vehicle-day`) reviewed on 2 November 2026 by the
   author, chassis engineering background: no model change; one open item,

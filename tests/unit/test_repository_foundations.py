@@ -1,6 +1,7 @@
 """Checks on the repository foundations: pinned versions and secret hygiene."""
 
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -115,6 +116,113 @@ def test_uv_build_bound_follows_the_uv_version() -> None:
     )
 
 
+def test_terraform_version_agrees_everywhere() -> None:
+    """NFR-07: infra/envs/local requires exactly the Terraform of the CI Lint job and of the install
+    command in docs/SETUP.md, and the setup-terraform step takes it from env.TERRAFORM_VERSION."""
+    versions_tf = ROOT / "infra/envs/local/versions.tf"
+    assert versions_tf.exists(), "infra/envs/local/versions.tf is missing"
+    required = re.findall(
+        r'^\s*required_version\s*=\s*"=\s*(\d+\.\d+\.\d+)"\s*$',
+        versions_tf.read_text(),
+        re.MULTILINE,
+    )
+    setup = re.findall(r"\bterraform=(\d+\.\d+\.\d+)-\d+\b", (ROOT / "docs/SETUP.md").read_text())
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    ci = workflow["env"]["TERRAFORM_VERSION"]
+    assert len(required) == 1, f"infra/envs/local/versions.tf: exact required_version {required}"
+    assert len(setup) == 1, f"docs/SETUP.md: {setup}"
+    versions = {"versions.tf": required[0], "docs/SETUP.md": setup[0], "ci.yml": ci}
+    assert len(set(versions.values())) == 1, f"Terraform versions differ: {versions}"
+    setup_steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith("hashicorp/setup-terraform@")
+    ]
+    assert setup_steps, "ci.yml: no hashicorp/setup-terraform step"
+    for step in setup_steps:
+        version = step.get("with", {}).get("terraform_version")
+        assert version == "${{ env.TERRAFORM_VERSION }}", f"setup-terraform {version!r}"
+
+
+def test_aws_provider_lock_matches_the_exact_pin() -> None:
+    """NFR-07: infra/envs/local pins hashicorp/aws to one exact version, its committed lock file
+    records that version, and the kinesis module states only the major range it is written for."""
+    versions_tf = ROOT / "infra/envs/local/versions.tf"
+    assert versions_tf.exists(), "infra/envs/local/versions.tf is missing"
+    pins = re.findall(
+        r'source\s*=\s*"hashicorp/aws"\s*\n\s*version\s*=\s*"=\s*(\d+\.\d+\.\d+)"',
+        versions_tf.read_text(),
+    )
+    assert len(pins) == 1, f"infra/envs/local/versions.tf: exact hashicorp/aws pins {pins}"
+    lock = ROOT / "infra/envs/local/.terraform.lock.hcl"
+    assert lock.exists(), "no lock file: run terraform -chdir=infra/envs/local init"
+    locked = re.findall(
+        r'^provider "registry\.terraform\.io/hashicorp/aws" \{\n\s*version\s*=\s*"([^"]+)"',
+        lock.read_text(),
+        re.MULTILINE,
+    )
+    assert locked == pins, f"lock file records {locked}, versions.tf pins {pins}"
+    assert pins[0].split(".")[0] == "6", pins[0]
+    module = (ROOT / "infra/modules/kinesis/versions.tf").read_text()
+    ranges = re.findall(r'source\s*=\s*"hashicorp/aws"\s*\n\s*version\s*=\s*"([^"]+)"', module)
+    assert ranges == [">= 6.0, < 7.0"], f"infra/modules/kinesis/versions.tf: {ranges}"
+
+
+def test_tflint_aws_plugin_is_pinned() -> None:
+    """NFR-07: .tflint.hcl enables the AWS ruleset of terraform-linters at one exact release, with
+    the signature verification of tflint left at its default (no `signature` attribute: auto)."""
+    config = (ROOT / ".tflint.hcl").read_text()
+    blocks = re.findall(r'^plugin "aws" \{\n(.*?)^\}', config, re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 1, f'.tflint.hcl: {len(blocks)} plugin "aws" blocks'
+    attributes = dict(re.findall(r'^\s*(\w+)\s*=\s*"?([^"\n]*?)"?\s*$', blocks[0], re.MULTILINE))
+    assert attributes.get("enabled") == "true", attributes
+    assert attributes.get("source") == "github.com/terraform-linters/tflint-ruleset-aws", attributes
+    assert re.fullmatch(r"\d+\.\d+\.\d+", attributes.get("version", "")), attributes
+    assert "signature" not in attributes, attributes
+
+
+def test_tflint_hook_installs_plugins_in_the_ignored_repository_directory() -> None:
+    """The tflint hook installs its plugins into the git-ignored .tflint.d/ of the repository
+    (mounted at /src) before linting, and also runs when .tflint.hcl changes; the Lint job caches
+    that directory, keyed on .tflint.hcl, and gives the hook GITHUB_TOKEN for tflint --init."""
+    pre_commit = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    hooks = [
+        hook for repo in pre_commit["repos"] for hook in repo["hooks"] if hook["id"] == "tflint"
+    ]
+    assert len(hooks) == 1, f"{len(hooks)} tflint hooks"
+    entry = shlex.split(hooks[0]["entry"])
+    assert "TFLINT_PLUGIN_DIR=/src/.tflint.d/plugins" in entry, entry
+    assert entry[entry.index("TFLINT_PLUGIN_DIR=/src/.tflint.d/plugins") - 1] == "-e", entry
+    # The attestation check keeps its sigstore trust cache under $HOME, which must be writable.
+    assert "HOME=/src/.tflint.d/home" in entry, entry
+    assert entry[entry.index("HOME=/src/.tflint.d/home") - 1] == "-e", entry
+    # Passed on from the caller's environment when set (CI), for tflint --init.
+    assert "GITHUB_TOKEN" in entry, entry
+    assert entry[entry.index("GITHUB_TOKEN") - 1] == "-e", entry
+    script = entry[-1]
+    assert "tflint --init" in script, script
+    assert script.index("tflint --init") < script.rindex("tflint --recursive"), script
+    assert re.search(hooks[0]["files"], ".tflint.hcl"), hooks[0]["files"]
+    assert _is_ignored(
+        ".tflint.d/plugins/github.com/terraform-linters/tflint-ruleset-aws/0.50.0/tflint-ruleset-aws"
+    )
+
+    steps = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["lint"]["steps"]
+    caches = [
+        step
+        for step in steps
+        if step.get("uses", "").startswith("actions/cache@")
+        and step.get("with", {}).get("path") == ".tflint.d"
+    ]
+    assert len(caches) == 1, f"{len(caches)} caches of .tflint.d in the Lint job"
+    assert "hashFiles('.tflint.hcl')" in caches[0]["with"]["key"], caches[0]["with"]["key"]
+    hook_runs = [step for step in steps if "pre-commit run" in step.get("run", "")]
+    assert len(hook_runs) == 1, f"{len(hook_runs)} pre-commit steps in the Lint job"
+    token = hook_runs[0].get("env", {}).get("GITHUB_TOKEN")
+    assert token == "${{ secrets.GITHUB_TOKEN }}", token
+
+
 def test_actions_are_pinned_to_one_commit_everywhere() -> None:
     """NFR-07: every action in both workflows is pinned to a full commit SHA, the same one wherever
     it is used."""
@@ -210,6 +318,7 @@ def test_every_build_context_copy_is_allowed_and_an_image_input() -> None:
         "infra/envs/local/terraform.tfstate",
         "infra/envs/local/terraform.tfstate.backup",
         "infra/envs/local/.terraform/providers",
+        "infra/envs/local/localstack_providers_override.tf",
         "infra/envs/aws-demo/demo.tfvars",
         "certs/vehicle-001.pem",
         "certs/vehicle-001.key",
@@ -222,7 +331,9 @@ def test_sensitive_files_are_ignored(path: str) -> None:
     assert _is_ignored(path)
 
 
-@pytest.mark.parametrize("path", [".env.example", ".claude/settings.json"])
+@pytest.mark.parametrize(
+    "path", [".env.example", ".claude/settings.json", "infra/envs/local/.terraform.lock.hcl"]
+)
 def test_shared_configuration_is_tracked(path: str) -> None:
     """NFR-03: the committed templates are not swallowed by the ignore rules."""
     assert not _is_ignored(path)
