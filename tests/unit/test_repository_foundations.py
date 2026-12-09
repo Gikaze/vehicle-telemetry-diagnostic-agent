@@ -1,6 +1,7 @@
 """Checks on the repository foundations: pinned versions and secret hygiene."""
 
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -166,6 +167,60 @@ def test_aws_provider_lock_matches_the_exact_pin() -> None:
     module = (ROOT / "infra/modules/kinesis/versions.tf").read_text()
     ranges = re.findall(r'source\s*=\s*"hashicorp/aws"\s*\n\s*version\s*=\s*"([^"]+)"', module)
     assert ranges == [">= 6.0, < 7.0"], f"infra/modules/kinesis/versions.tf: {ranges}"
+
+
+def test_tflint_aws_plugin_is_pinned() -> None:
+    """NFR-07: .tflint.hcl enables the AWS ruleset of terraform-linters at one exact release, with
+    the signature verification of tflint left at its default (no `signature` attribute: auto)."""
+    config = (ROOT / ".tflint.hcl").read_text()
+    blocks = re.findall(r'^plugin "aws" \{\n(.*?)^\}', config, re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 1, f'.tflint.hcl: {len(blocks)} plugin "aws" blocks'
+    attributes = dict(re.findall(r'^\s*(\w+)\s*=\s*"?([^"\n]*?)"?\s*$', blocks[0], re.MULTILINE))
+    assert attributes.get("enabled") == "true", attributes
+    assert attributes.get("source") == "github.com/terraform-linters/tflint-ruleset-aws", attributes
+    assert re.fullmatch(r"\d+\.\d+\.\d+", attributes.get("version", "")), attributes
+    assert "signature" not in attributes, attributes
+
+
+def test_tflint_hook_installs_plugins_in_the_ignored_repository_directory() -> None:
+    """The tflint hook installs its plugins into the git-ignored .tflint.d/ of the repository
+    (mounted at /src) before linting, and also runs when .tflint.hcl changes; the Lint job caches
+    that directory, keyed on .tflint.hcl, and gives the hook GITHUB_TOKEN for tflint --init."""
+    pre_commit = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    hooks = [
+        hook for repo in pre_commit["repos"] for hook in repo["hooks"] if hook["id"] == "tflint"
+    ]
+    assert len(hooks) == 1, f"{len(hooks)} tflint hooks"
+    entry = shlex.split(hooks[0]["entry"])
+    assert "TFLINT_PLUGIN_DIR=/src/.tflint.d/plugins" in entry, entry
+    assert entry[entry.index("TFLINT_PLUGIN_DIR=/src/.tflint.d/plugins") - 1] == "-e", entry
+    # The attestation check keeps its sigstore trust cache under $HOME, which must be writable.
+    assert "HOME=/src/.tflint.d/home" in entry, entry
+    assert entry[entry.index("HOME=/src/.tflint.d/home") - 1] == "-e", entry
+    # Passed on from the caller's environment when set (CI), for tflint --init.
+    assert "GITHUB_TOKEN" in entry, entry
+    assert entry[entry.index("GITHUB_TOKEN") - 1] == "-e", entry
+    script = entry[-1]
+    assert "tflint --init" in script, script
+    assert script.index("tflint --init") < script.rindex("tflint --recursive"), script
+    assert re.search(hooks[0]["files"], ".tflint.hcl"), hooks[0]["files"]
+    assert _is_ignored(
+        ".tflint.d/plugins/github.com/terraform-linters/tflint-ruleset-aws/0.50.0/tflint-ruleset-aws"
+    )
+
+    steps = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["lint"]["steps"]
+    caches = [
+        step
+        for step in steps
+        if step.get("uses", "").startswith("actions/cache@")
+        and step.get("with", {}).get("path") == ".tflint.d"
+    ]
+    assert len(caches) == 1, f"{len(caches)} caches of .tflint.d in the Lint job"
+    assert "hashFiles('.tflint.hcl')" in caches[0]["with"]["key"], caches[0]["with"]["key"]
+    hook_runs = [step for step in steps if "pre-commit run" in step.get("run", "")]
+    assert len(hook_runs) == 1, f"{len(hook_runs)} pre-commit steps in the Lint job"
+    token = hook_runs[0].get("env", {}).get("GITHUB_TOKEN")
+    assert token == "${{ secrets.GITHUB_TOKEN }}", token
 
 
 def test_actions_are_pinned_to_one_commit_everywhere() -> None:

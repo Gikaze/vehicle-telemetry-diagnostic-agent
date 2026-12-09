@@ -1,6 +1,7 @@
 # Hooks run on every commit (make setup installs them) and in CI (make lint).
 # Every rev is pinned (NFR-07). gitleaks and hadolint are installed by pre-commit;
-# tflint runs in Docker, so Docker Desktop must be running to commit Terraform files.
+# tflint runs in Docker, so Docker Desktop must be running to commit Terraform files;
+# its AWS plugin is downloaded once into .tflint.d/.
 default_install_hook_types: [pre-commit]
 
 repos:
@@ -43,8 +44,16 @@ repos:
       - id: tflint
         name: tflint
         language: docker_image
-        entry: ghcr.io/terraform-linters/tflint:v0.64.0 --recursive --config=/src/.tflint.hcl
-        files: \.tf$
+        # The AWS plugin of .tflint.hcl is installed into the repository's git-ignored .tflint.d/ (mounted
+        # at /src); tflint --init sends no request once the pinned version is there. GITHUB_TOKEN is
+        # passed on when set (CI), for the GitHub API rate limit of --init. HOME points into .tflint.d/
+        # too: the attestation check at install keeps its sigstore trust cache under $HOME/.sigstore,
+        # and the image's HOME (/) is not writable by the hook's user.
+        entry: >-
+          -e TFLINT_PLUGIN_DIR=/src/.tflint.d/plugins -e HOME=/src/.tflint.d/home -e GITHUB_TOKEN
+          --entrypoint /bin/sh ghcr.io/terraform-linters/tflint:v0.64.0
+          -c 'tflint --init --recursive --config=/src/.tflint.hcl && tflint --recursive --config=/src/.tflint.hcl'
+        files: (\.tf|\.tflint\.hcl)$
         pass_filenames: false
 
   - repo: https://github.com/AleksaC/hadolint-py
