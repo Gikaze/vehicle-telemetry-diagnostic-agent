@@ -52,6 +52,12 @@ jobs:
           # For the GitHub API calls of tflint --init (the tflint hook passes it on).
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pre-commit run --all-files --show-diff-on-failure
+      # After the hooks, so they lint a clean checkout (init writes infra/envs/local/.terraform/).
+      # A provider pin that disagrees with the committed lock file fails the read-only init.
+      - name: Terraform init (lock file read-only) and validate, infra/envs/local
+        run: |
+          terraform -chdir=infra/envs/local init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=infra/envs/local validate
 
   test:
     name: Unit tests
