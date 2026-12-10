@@ -1,0 +1,112 @@
+"""Messages to items: parsing, ingestion checks and keys. Pure, standard library only.
+
+- parse: a record's bytes to a dict, numbers with a fraction or exponent read as Decimal, so a
+  stored number is the published decimal, never a binary float (DynamoDB keeps numbers as text);
+- check: only the fields the key and the item need (message_type, schema_version, vehicle_id, seq,
+  window_start, and an event's trigger); full schema validation stays in the simulator tests. A
+  failed check raises InvalidRecord naming the field, never the payload;
+- sort_key: the message identity of the simulator spec (section 5) as the table's sort key:
+  M#<window_start> for a periodic message, E#<window_start>#<trigger.signal> for an event,
+  E#<window_start>#dtcs#<code> for a DTC event. window_start has one fixed form (UTC, whole
+  milliseconds), so the lexical order of a vehicle's keys is their time order;
+- item: the message's own fields, plus sk, payload_sha256 (hex SHA-256 of the record's bytes as
+  received) and ingested_at (UTC, milliseconds).
+"""
+
+import datetime
+import hashlib
+import json
+import re
+from decimal import Decimal
+from typing import Any
+
+MESSAGE_TYPES = ("periodic", "event")
+SCHEMA_VERSION = 1
+# The time stamp form of the spec (section 5): ISO 8601 UTC in whole milliseconds.
+TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
+DTC_SIGNAL = "dtcs"
+
+
+class InvalidRecord(ValueError):
+    """A record the function cannot key: not a JSON object, or a field the key needs is wrong."""
+
+
+def _refuse_constant(name: str) -> None:
+    """json.loads reads NaN, Infinity and -Infinity as floats, which parse_float never sees; the
+    spec has no NaN in a message."""
+    raise InvalidRecord(f"the record holds {name}, which is not a JSON number")
+
+
+def parse(data: bytes) -> dict[str, Any]:
+    """The record's JSON object, numbers with a fraction or exponent as Decimal."""
+    try:
+        message = json.loads(data, parse_float=Decimal, parse_constant=_refuse_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise InvalidRecord(f"the record is not JSON: {error.__class__.__name__}") from None
+    if not isinstance(message, dict):
+        raise InvalidRecord("the record is not a JSON object")
+    return message
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int  # bool is a subclass of int, and is refused
+
+
+def _non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def check(message: dict[str, Any]) -> None:
+    """InvalidRecord, naming the field, if a field the key or the item needs is wrong."""
+    if message.get("message_type") not in MESSAGE_TYPES:
+        raise InvalidRecord(f"message_type must be one of {', '.join(MESSAGE_TYPES)}")
+    version = message.get("schema_version")
+    if not (_is_int(version) and version == SCHEMA_VERSION):
+        raise InvalidRecord(f"schema_version must be the integer {SCHEMA_VERSION}")
+    if not _non_empty_str(message.get("vehicle_id")):
+        raise InvalidRecord("vehicle_id must be a non-empty string")
+    seq = message.get("seq")
+    if not (_is_int(seq) and seq >= 0):
+        raise InvalidRecord("seq must be a non-negative integer")
+    start = message.get("window_start")
+    if not (isinstance(start, str) and TIMESTAMP.fullmatch(start)):
+        raise InvalidRecord("window_start must be a UTC time stamp in milliseconds")
+    if message["message_type"] == "event":
+        trigger = message.get("trigger")
+        if not isinstance(trigger, dict):
+            raise InvalidRecord("trigger must be an object in an event")
+        if not _non_empty_str(trigger.get("signal")):
+            raise InvalidRecord("trigger.signal must be a non-empty string")
+        if trigger["signal"] == DTC_SIGNAL:
+            dtc = trigger.get("dtc")
+            if not isinstance(dtc, dict):
+                raise InvalidRecord("trigger.dtc must be an object in a DTC event")
+            if not _non_empty_str(dtc.get("code")):
+                raise InvalidRecord("trigger.dtc.code must be a non-empty string")
+
+
+def sort_key(message: dict[str, Any]) -> str:
+    """The sort key of a checked message."""
+    start = message["window_start"]
+    if message["message_type"] == "periodic":
+        return f"M#{start}"
+    trigger = message["trigger"]
+    if trigger["signal"] == DTC_SIGNAL:
+        return f"E#{start}#{DTC_SIGNAL}#{trigger['dtc']['code']}"
+    return f"E#{start}#{trigger['signal']}"
+
+
+def item(message: dict[str, Any], data: bytes, ingested_at: str) -> dict[str, Any]:
+    """The item stored for a checked message received as `data`."""
+    return {
+        **message,
+        "sk": sort_key(message),
+        "payload_sha256": hashlib.sha256(data).hexdigest(),
+        "ingested_at": ingested_at,
+    }
+
+
+def ingested_at_now(now: datetime.datetime | None = None) -> str:
+    """`now` (default: the current time) in UTC, whole milliseconds, with a Z suffix."""
+    moment = (now or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
