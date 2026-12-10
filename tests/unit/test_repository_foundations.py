@@ -169,7 +169,7 @@ def test_terraform_version_agrees_everywhere() -> None:
 
 def test_aws_provider_lock_matches_the_exact_pin() -> None:
     """NFR-07: infra/envs/local pins hashicorp/aws to one exact version, its committed lock file
-    records that version, and the kinesis module states only the major range it is written for."""
+    records that version, and every module states only the major ranges it is written for."""
     versions_tf = ROOT / "infra/envs/local/versions.tf"
     assert versions_tf.exists(), "infra/envs/local/versions.tf is missing"
     pins = re.findall(
@@ -186,9 +186,40 @@ def test_aws_provider_lock_matches_the_exact_pin() -> None:
     )
     assert locked == pins, f"lock file records {locked}, versions.tf pins {pins}"
     assert pins[0].split(".")[0] == "6", pins[0]
-    module = (ROOT / "infra/modules/kinesis/versions.tf").read_text()
-    ranges = re.findall(r'source\s*=\s*"hashicorp/aws"\s*\n\s*version\s*=\s*"([^"]+)"', module)
-    assert ranges == [">= 6.0, < 7.0"], f"infra/modules/kinesis/versions.tf: {ranges}"
+    # Each module's provider ranges, written here: a new module must be added to this table.
+    expected = {
+        "kinesis": {"hashicorp/aws": ">= 6.0, < 7.0"},
+        "dynamodb": {"hashicorp/aws": ">= 6.0, < 7.0"},
+        "lambda": {"hashicorp/aws": ">= 6.0, < 7.0", "hashicorp/archive": ">= 2.8, < 3.0"},
+    }
+    modules = {path.name for path in (ROOT / "infra/modules").iterdir() if path.is_dir()}
+    assert modules == set(expected), f"infra/modules: {sorted(modules)}"
+    for name, providers in expected.items():
+        versions = ROOT / "infra/modules" / name / "versions.tf"
+        assert versions.exists(), f"{versions.relative_to(ROOT)} is missing"
+        ranges = dict(
+            re.findall(
+                r'source\s*=\s*"(hashicorp/\w+)"\s*\n\s*version\s*=\s*"([^"]+)"',
+                versions.read_text(),
+            )
+        )
+        assert ranges == providers, f"infra/modules/{name}/versions.tf: {ranges}"
+
+
+def test_archive_provider_lock_matches_the_exact_pin() -> None:
+    """NFR-07: infra/envs/local pins hashicorp/archive, which builds the Lambda zip, to one exact
+    version, and its committed lock file records that version."""
+    versions_tf = (ROOT / "infra/envs/local/versions.tf").read_text()
+    pins = re.findall(
+        r'source\s*=\s*"hashicorp/archive"\s*\n\s*version\s*=\s*"=\s*(\d+\.\d+\.\d+)"', versions_tf
+    )
+    assert len(pins) == 1, f"infra/envs/local/versions.tf: exact hashicorp/archive pins {pins}"
+    locked = re.findall(
+        r'^provider "registry\.terraform\.io/hashicorp/archive" \{\n\s*version\s*=\s*"([^"]+)"',
+        (ROOT / "infra/envs/local/.terraform.lock.hcl").read_text(),
+        re.MULTILINE,
+    )
+    assert locked == pins, f"lock file records {locked}, versions.tf pins {pins}"
 
 
 def test_tflint_aws_plugin_is_pinned() -> None:
@@ -341,6 +372,7 @@ def test_every_build_context_copy_is_allowed_and_an_image_input() -> None:
         "infra/envs/local/terraform.tfstate.backup",
         "infra/envs/local/.terraform/providers",
         "infra/envs/local/localstack_providers_override.tf",
+        "infra/envs/local/build/vtda-ingest.zip",
         "infra/envs/aws-demo/demo.tfvars",
         "certs/vehicle-001.pem",
         "certs/vehicle-001.key",
