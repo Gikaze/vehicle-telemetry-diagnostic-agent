@@ -1,8 +1,8 @@
 """Ingestion checks (D9) and number parsing (D7).
 
 The function checks only the fields it needs to build the key and the item; each check refuses a
-bad value with InvalidRecord naming the field. Numbers are read as the published decimals, never as
-binary floats. Full schema validation stays in the simulator tests.
+bad value with InvalidRecord naming the field. Numbers are read as their published decimal values,
+never as binary floats. Full schema validation stays in the simulator tests.
 """
 
 import copy
@@ -121,9 +121,11 @@ def test_numbers_are_read_as_the_published_decimals() -> None:
     assert [type(parsed[key]) for key in "xyzw"] == [Decimal, Decimal, int, Decimal]
 
 
-def test_a_stored_number_is_the_published_decimal() -> None:
-    """DynamoDB stores a number as its decimal text: boto3's serializer gives the published text,
-    which a binary float (0.1 is 0.1000000000000000055...) would not."""
+def test_a_number_is_sent_as_the_published_decimal_value() -> None:
+    """boto3 sends a number to DynamoDB as a string; for the parsed Decimal that string has the
+    published decimal value, which a binary float's (0.1 is 0.1000000000000000055...) would not.
+    DynamoDB then keeps the value, not the text: leading and trailing zeroes are trimmed (DynamoDB
+    developer guide, data types)."""
     parsed = parse(b'{"x":0.1,"y":19.9}')
     serializer = TypeSerializer()
     assert serializer.serialize(parsed["x"]) == {"N": "0.1"}

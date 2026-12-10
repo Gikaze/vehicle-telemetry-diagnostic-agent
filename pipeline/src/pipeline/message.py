@@ -1,7 +1,9 @@
 """Messages to items: parsing, ingestion checks and keys. Pure, standard library only.
 
 - parse: a record's bytes to a dict, numbers with a fraction or exponent read as Decimal, so a
-  stored number is the published decimal, never a binary float (DynamoDB keeps numbers as text);
+  stored number has the published decimal value, never a binary float's. DynamoDB keeps a number's
+  value, up to 38 digits of precision, not its text: "Leading and trailing zeroes are trimmed"
+  (DynamoDB developer guide, data types), so 10.0 may come back as 10;
 - check: only the fields the key and the item need (message_type, schema_version, vehicle_id, seq,
   window_start, and an event's trigger); full schema validation stays in the simulator tests. A
   failed check raises InvalidRecord naming the field, never the payload;
