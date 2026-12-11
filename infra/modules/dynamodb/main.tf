@@ -2,6 +2,8 @@
 # E#<window_start>#<signal> for an event, E#<window_start>#dtcs#<code> for a DTC event, so the lexical
 # order of a vehicle's keys is its time order.
 resource "aws_dynamodb_table" "this" {
+  #checkov:skip=CKV_AWS_28:a disposable demo environment, destroyed after each demo; continuous backups are a production choice
+  #checkov:skip=CKV_AWS_119:encrypted at rest with the AWS owned key at no additional charge; a customer managed key is billed monthly
   name         = var.name
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "vehicle_id"

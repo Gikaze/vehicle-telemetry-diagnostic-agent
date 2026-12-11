@@ -276,6 +276,29 @@ def test_tflint_hook_installs_plugins_in_the_ignored_repository_directory() -> N
     assert token == "${{ secrets.GITHUB_TOKEN }}", token
 
 
+def test_checkov_hook_is_pinned() -> None:
+    """NFR-07: Checkov runs as a pre-commit hook pinned to one release. NFR-04: it scans the
+    Terraform framework only, leaves out .terraform and .tflint.d, and fails on any failed check
+    (no soft fail); the hook's own entry already holds `-d .`, so the arguments add no directory."""
+    pre_commit = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    repos = [
+        repo
+        for repo in pre_commit["repos"]
+        if repo["repo"] == "https://github.com/bridgecrewio/checkov"
+    ]
+    assert len(repos) == 1, f"{len(repos)} checkov repos"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", repos[0]["rev"]), repos[0]["rev"]
+    hooks = repos[0]["hooks"]
+    assert [hook["id"] for hook in hooks] == ["checkov"], hooks
+    args = hooks[0].get("args", [])
+    pairs = list(zip(args, args[1:], strict=False))
+    assert ("--framework", "terraform") in pairs, args
+    assert ("--skip-path", ".terraform") in pairs, args
+    assert ("--skip-path", ".tflint.d") in pairs, args
+    forbidden = {"--soft-fail", "--soft-fail-on", "-d", "--directory"}
+    assert not forbidden & {arg.split("=")[0] for arg in args}, args
+
+
 def test_actions_are_pinned_to_one_commit_everywhere() -> None:
     """NFR-07: every action in both workflows is pinned to a full commit SHA, the same one wherever
     it is used."""

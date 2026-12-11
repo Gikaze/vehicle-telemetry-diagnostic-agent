@@ -10,11 +10,19 @@ data "archive_file" "this" {
 }
 
 resource "aws_cloudwatch_log_group" "this" {
+  #checkov:skip=CKV_AWS_338:a disposable demo environment, destroyed after each demo; long retention is a production choice
+  #checkov:skip=CKV_AWS_158:CloudWatch Logs always encrypts log data at rest; a customer managed key is billed monthly
   name              = "/aws/lambda/${var.function_name}"
   retention_in_days = var.log_retention_days
 }
 
 resource "aws_lambda_function" "this" {
+  #checkov:skip=CKV_AWS_50:no tracing in this project; the function logs its counts as Embedded Metric Format lines
+  #checkov:skip=CKV_AWS_115:invoked only by the Kinesis event source mapping, which runs one batch per shard at a time (parallelization_factor 1), so concurrency is bounded by the shard count
+  #checkov:skip=CKV_AWS_116:a function's dead-letter queue receives failed asynchronous invocations only; the event source mapping invokes it synchronously, so failure handling goes on the mapping (FR-19)
+  #checkov:skip=CKV_AWS_117:no private resource to reach: the function calls only AWS service endpoints, and the project defines no VPC
+  #checkov:skip=CKV_AWS_173:the only variable is the table name, not a secret; Lambda encrypts environment variables at rest with an AWS managed key by default
+  #checkov:skip=CKV_AWS_272:the zip is built by Terraform from the reviewed repository source; the project has no signing profile
   function_name    = var.function_name
   role             = aws_iam_role.this.arn
   runtime          = "python3.12"
