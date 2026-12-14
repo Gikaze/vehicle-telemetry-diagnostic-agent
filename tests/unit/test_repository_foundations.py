@@ -318,6 +318,76 @@ def test_actions_are_pinned_to_one_commit_everywhere() -> None:
         assert used_in.get(action) == {path.name for path in WORKFLOWS}, action
 
 
+# The condition of the Integration tests job: pull requests from forks receive no secrets (D14).
+SAME_REPOSITORY_ONLY = (
+    "github.event_name != 'pull_request' || "
+    "github.event.pull_request.head.repo.full_name == github.repository"
+)
+
+
+def test_lstk_version_agrees_everywhere() -> None:
+    """NFR-07: one lstk version in ci.yml (LSTK_VERSION), the install commands of docs/SETUP.md and
+    the NFR-07 note; the Integration tests job installs that release from LSTK_VERSION and checks it
+    against the release checksums, failing when the archive is not listed."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    ci = workflow["env"]["LSTK_VERSION"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", ci), ci
+    setup_text = (ROOT / "docs/SETUP.md").read_text()
+    setup = set(
+        re.findall(r"gh release download v(\d+\.\d+\.\d+) --repo localstack/lstk", setup_text)
+    )
+    setup |= set(re.findall(r"\blstk_(\d+\.\d+\.\d+)_linux_amd64\b", setup_text))
+    assert len(setup) == 1, f"docs/SETUP.md: lstk versions {sorted(setup)}"
+    note = re.findall(r"`lstk` CLI \((\d+\.\d+\.\d+)", (ROOT / "docs/requirements.md").read_text())
+    assert len(note) == 1, f"docs/requirements.md: lstk versions {note}"
+    versions = {"ci.yml": ci, "docs/SETUP.md": setup.pop(), "docs/requirements.md": note[0]}
+    assert len(set(versions.values())) == 1, f"lstk versions differ: {versions}"
+
+    installs = [
+        step["run"]
+        for step in workflow["jobs"]["integration"]["steps"]
+        if "gh release download" in step.get("run", "")
+    ]
+    assert len(installs) == 1, f"{len(installs)} lstk install steps in the Integration tests job"
+    script = installs[0]
+    assert '"v${LSTK_VERSION}"' in script, script
+    assert "lstk_${LSTK_VERSION}_linux_amd64" in script, script
+    assert "sha256sum --check --strict" in script, script
+    assert "--ignore-missing" not in script, script
+
+
+def test_localstack_token_reaches_the_make_up_step_only() -> None:
+    """D14: the LocalStack CI auth token, a repository secret, is set in the env of one step only,
+    the `make up` step of the Integration tests job; that job is skipped for pull requests from
+    forks and is never allowed to fail silently."""
+    reference = "secrets.LOCALSTACK_AUTH_TOKEN"
+    counts = {path.name: path.read_text().count(reference) for path in WORKFLOWS}
+    assert sum(counts.values()) == 1, counts
+
+    carriers = []
+    for path in WORKFLOWS:
+        workflow = yaml.safe_load(path.read_text())
+        assert "LOCALSTACK_AUTH_TOKEN" not in workflow.get("env", {}), path.name
+        for job_id, job in workflow["jobs"].items():
+            assert "LOCALSTACK_AUTH_TOKEN" not in job.get("env", {}), f"{path.name}: {job_id}"
+            for step in job.get("steps", []):
+                assert "LOCALSTACK_AUTH_TOKEN" not in step.get("run", ""), f"{path.name}: {step}"
+                if "LOCALSTACK_AUTH_TOKEN" in step.get("env", {}):
+                    carriers.append((path.name, job_id, step))
+    assert len(carriers) == 1, carriers
+    workflow_name, job_id, step = carriers[0]
+    assert (workflow_name, job_id) == ("ci.yml", "integration"), carriers[0]
+    assert step["run"] == "make up", step
+    assert step["env"]["LOCALSTACK_AUTH_TOKEN"] == "${{ secrets.LOCALSTACK_AUTH_TOKEN }}", step
+
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["integration"]
+    assert job.get("if") == SAME_REPOSITORY_ONLY, job.get("if")
+    assert "continue-on-error" not in job, job
+    runs = [step.get("run") for step in job["steps"]]
+    assert "make test-int" in runs, runs
+    assert runs.index("make up") < runs.index("make test-int"), runs
+
+
 def test_simulator_image_data_directory_is_root_owned_and_runs_as_nonroot() -> None:
     """The final stage creates /data as root (WORKDIR creates it as the current user, and the
     distroless nonroot base is already 65532), then runs as 65532:65532. Rules as written; the

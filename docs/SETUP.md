@@ -73,7 +73,9 @@ cd ~ && lstk --version                              # lstk 1.3.0
 ```
 
 `lstk` announces newer versions on start; do not run `lstk update`, which installs the latest release.
-Change the pinned version deliberately, here and in the NFR-07 note of `docs/requirements.md`.
+Change the pinned version deliberately, here, in `LSTK_VERSION` of `.github/workflows/ci.yml` (the Integration
+tests job installs the same release) and in the NFR-07 note of `docs/requirements.md`; a unit test checks that
+they agree.
 
 ## 4. Accounts and authentication
 
