@@ -30,7 +30,8 @@ uv, pre-commit and Terraform are pinned (NFR-07). These versions must stay in sy
 `.github/workflows/ci.yml`; change both together. The uv version is also in the `env` block of
 `.github/workflows/simulator-24h.yml` and in the uv image tag of `simulator.Dockerfile`: a unit test
 (`tests/unit/test_repository_foundations.py`) fails when the four disagree, or when the `uv_build` bound of
-`simulator/pyproject.toml` does not start at that version and stop before its next minor release.
+each workspace package (`simulator/pyproject.toml`, `pipeline/pyproject.toml`) does not start at that version
+and stop before its next minor release.
 
 ```bash
 # Base tools
@@ -100,24 +101,35 @@ lstk configuration; a bare `lstk` or `lstk start` uses the tag from that configu
 Once LocalStack has started, `make up` applies the Terraform environment `infra/envs/local` through
 `lstk terraform`, in two steps:
 
-1. `init` with the committed lock file read-only (`-lockfile=readonly`): it installs the pinned AWS provider
-   and fails if the pin in `infra/envs/local/versions.tf` disagrees with `.terraform.lock.hcl`.
+1. `init` with the committed lock file read-only (`-lockfile=readonly`): it installs the pinned AWS and archive
+   providers and fails if a pin in `infra/envs/local/versions.tf` disagrees with `.terraform.lock.hcl`.
 2. `apply`, with the endpoint and region given to lstk from the `Makefile` variables `LOCALSTACK_ENDPOINT`
    (`http://localhost:4566`) and `LOCALSTACK_REGION` (`eu-central-1`). It creates the Kinesis stream
-   `vtda-telemetry`.
+   `vtda-telemetry`, the DynamoDB table `vtda-telemetry`, and the function `vtda-ingest` with its role, its log
+   group and its Kinesis trigger. Terraform builds the function's zip from `pipeline/src` into
+   `infra/envs/local/build/` (git-ignored).
+
+**Docker must be running for `make up`:** LocalStack runs each Lambda function in a container, and lstk gives it
+the Docker socket. The first `make up` pulls the AWS Lambda base image `public.ecr.aws/lambda/python:3.12`, so it
+needs network access once.
 
 The Terraform state stays in `infra/envs/local`. It is local, git-ignored and disposable: `make down` stops
-LocalStack and the stream goes with it. The next `make up` sees in its refresh that the stream was deleted
-outside Terraform, and creates it again. A second `make up` while LocalStack runs changes nothing.
+LocalStack, and the stream, the table and the function go with it. The next `make up` sees in its refresh that
+they were deleted outside Terraform, and creates them again. A second `make up` while LocalStack runs changes
+nothing. With the stack running, `make test-int` runs the integration tests against it.
 
-**Changing the provider pin.** Edit the exact `version` of `hashicorp/aws` in `infra/envs/local/versions.tf`,
-then update the lock file and commit both files together:
+**Changing a provider pin.** Edit the exact `version` of `hashicorp/aws` or `hashicorp/archive` in
+`infra/envs/local/versions.tf`, then update the lock file and commit both files together:
 
 ```bash
 terraform -chdir=infra/envs/local init -upgrade -input=false
 ```
 
 Until the lock file is updated, the read-only `init` of `make up` and of the CI Lint job fails.
+
+**Integration tests in CI.** The Integration tests job of `.github/workflows/ci.yml` starts LocalStack with a CI
+auth token from the repository secret `LOCALSTACK_AUTH_TOKEN`: a dedicated CI token, never the developer token,
+given to the `make up` step only. Pull requests from forks get no secrets, so the job does not run on them.
 
 ## 5. Verification
 
@@ -142,8 +154,9 @@ make lint       # all pre-commit hooks on every file
 make test       # unit tests with coverage
 ```
 
-No linter needs a manual install: ruff comes from `uv.lock`, gitleaks and hadolint are installed by pre-commit,
-and tflint runs from a pinned container image. **Docker Desktop must be running to commit Terraform files**
+No linter needs a manual install: ruff comes from `uv.lock`; gitleaks, hadolint and Checkov are installed by
+pre-commit (its first run downloads them, so it needs network access once); and tflint runs from a pinned
+container image. **Docker Desktop must be running to commit Terraform files**
 (the tflint hook); `terraform fmt` uses the local Terraform.
 
 The tflint hook enables the AWS ruleset pinned in `.tflint.hcl`. Its first run downloads that plugin into

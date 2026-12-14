@@ -37,7 +37,7 @@ setup: ## Install dependencies (uv sync) and the git hooks
 	uv sync --locked
 	pre-commit install
 
-lint: ## Run all linters: ruff, terraform fmt, tflint, hadolint, gitleaks, file hygiene
+lint: ## Run all linters: ruff, terraform fmt, tflint, hadolint, checkov, gitleaks, file hygiene
 	pre-commit run --all-files
 
 schema: ## Regenerate the telemetry JSON Schema from simulator/catalogue.yaml
