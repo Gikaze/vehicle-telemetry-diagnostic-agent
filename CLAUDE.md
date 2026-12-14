@@ -51,7 +51,7 @@ Defined in the `Makefile` (created in M0; keep this list in sync with it):
 
 ```bash
 make setup      # uv sync + pre-commit install
-make lint       # ruff, terraform fmt -check, tflint, hadolint
+make lint       # ruff, terraform fmt -check, tflint, hadolint, checkov
 make test       # unit tests with coverage
 make test-int   # integration tests against LocalStack (requires `lstk` running)
 make test-24h   # fleet run, 100 vans × 24 h (UNTIL=09:00 cuts day 0): every message validated and checked
@@ -67,7 +67,8 @@ make down       # stop everything
 
 ```text
 simulator/       Fleet telemetry simulator (FR-01..03, FR-16..18); spec in docs/simulator-spec.md
-pipeline/        Lambda processor and anomaly rules (FR-04..07, FR-19)
+pipeline/        Lambda processor and anomaly rules (FR-04..07, FR-19); uv workspace member vtda-pipeline,
+                 no runtime dependency
 agent/           RAG diagnostic agent, tools, ingestion, Streamlit UI (FR-08..15)
 agent/corpus/    Synthetic technical documentation (Markdown)
 infra/modules/   Terraform modules (kinesis, lambda, dynamodb, iot, observability)
@@ -127,6 +128,11 @@ Keep the `Co-Authored-By` trailer that Claude Code adds: AI assistance is disclo
 - Pin Terraform (`required_version`) and provider versions; commit `.terraform.lock.hcl`.
 - One IAM role per Lambda, scoped to its own resources (least privilege, NFR-04). LocalStack does not enforce IAM:
   validate every policy with Checkov and keep it minimal; it is only truly tested on real AWS.
+- Checkov runs in pre-commit, so in `make lint` and CI, with zero failed checks. A skip is an inline
+  `#checkov:skip=<ID>:<reason>` comment whose reason also holds on real AWS (`aws-demo` reuses the modules).
+- Lambda zips are built by Terraform (`archive_file`, `hashicorp/archive`) from the package source
+  (`pipeline/src`) into a git-ignored `build/`. Functions use the runtime's boto3 (the NFR-07 exception), so
+  the zip holds project code only.
 - Kinesis-triggered Lambdas use partial batch failure reporting, capped retries and an SQS dead-letter queue (FR-19).
 - IoT Core resources (FR-20) cannot run on LocalStack Hobby: keep them in their own module, validated statically.
 - Never commit certificates or private keys.

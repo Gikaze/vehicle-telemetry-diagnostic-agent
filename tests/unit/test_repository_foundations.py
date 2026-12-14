@@ -100,20 +100,42 @@ def test_uv_version_agrees_everywhere() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", versions["ci.yml"]), versions
 
 
-def test_uv_build_bound_follows_the_uv_version() -> None:
-    """NFR-07: the simulator's build backend requirement starts at the pinned uv and stops before
-    its next minor release, so the uv that builds the package satisfies it with the backend bundled
-    in its executable (uv docs, "Bundled build backend"). The expected bound comes from
+@pytest.mark.parametrize("member", ["simulator", "pipeline"])
+def test_uv_build_bound_follows_the_uv_version(member: str) -> None:
+    """NFR-07: each workspace package's build backend requirement starts at the pinned uv and stops
+    before its next minor release, so the uv that builds the package satisfies it with the backend
+    bundled in its executable (uv docs, "Bundled build backend"). The expected bound comes from
     UV_VERSION."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     uv_version = workflow["env"]["UV_VERSION"]
     major, minor, _ = (int(part) for part in uv_version.split("."))
-    build = tomllib.loads((ROOT / "simulator/pyproject.toml").read_text())["build-system"]
+    build = tomllib.loads((ROOT / member / "pyproject.toml").read_text())["build-system"]
     assert build["build-backend"] == "uv_build"
     expected = f"uv_build>={uv_version},<{major}.{minor + 1}"
     assert build["requires"] == [expected], (
-        f"build-system requires {build['requires']}, expected {expected}"
+        f"{member}: build-system requires {build['requires']}, expected {expected}"
     )
+
+
+def test_pipeline_is_a_workspace_member_without_runtime_dependencies() -> None:
+    """D2: the pipeline package is a workspace member and declares no runtime dependency (the
+    Lambda function runs with its runtime's boto3); the tests' boto3 is declared in the root dev
+    group, so no test relies on the simulator's dependency by accident."""
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "pipeline" in root["tool"]["uv"]["workspace"]["members"]
+    assert root["tool"]["uv"]["sources"].get("vtda-pipeline") == {"workspace": True}
+    pipeline = tomllib.loads((ROOT / "pipeline/pyproject.toml").read_text())
+    assert pipeline["project"]["name"] == "vtda-pipeline"
+    assert pipeline["project"]["dependencies"] == []
+    assert pipeline["tool"]["uv"]["build-backend"]["module-name"] == "pipeline"
+    dev = [
+        re.split(r"[<>=!~ ;\[]", spec, maxsplit=1)[0] for spec in root["dependency-groups"]["dev"]
+    ]
+    assert "boto3" in dev, f"boto3 is not in the root dev group: {dev}"
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    locked = {package["name"]: package for package in lock["package"]}
+    assert "vtda-pipeline" in locked, "uv.lock has no vtda-pipeline: run uv lock"
+    assert locked["vtda-pipeline"].get("dependencies", []) == []
 
 
 def test_terraform_version_agrees_everywhere() -> None:
@@ -147,7 +169,7 @@ def test_terraform_version_agrees_everywhere() -> None:
 
 def test_aws_provider_lock_matches_the_exact_pin() -> None:
     """NFR-07: infra/envs/local pins hashicorp/aws to one exact version, its committed lock file
-    records that version, and the kinesis module states only the major range it is written for."""
+    records that version, and every module states only the major ranges it is written for."""
     versions_tf = ROOT / "infra/envs/local/versions.tf"
     assert versions_tf.exists(), "infra/envs/local/versions.tf is missing"
     pins = re.findall(
@@ -164,9 +186,40 @@ def test_aws_provider_lock_matches_the_exact_pin() -> None:
     )
     assert locked == pins, f"lock file records {locked}, versions.tf pins {pins}"
     assert pins[0].split(".")[0] == "6", pins[0]
-    module = (ROOT / "infra/modules/kinesis/versions.tf").read_text()
-    ranges = re.findall(r'source\s*=\s*"hashicorp/aws"\s*\n\s*version\s*=\s*"([^"]+)"', module)
-    assert ranges == [">= 6.0, < 7.0"], f"infra/modules/kinesis/versions.tf: {ranges}"
+    # Each module's provider ranges, written here: a new module must be added to this table.
+    expected = {
+        "kinesis": {"hashicorp/aws": ">= 6.0, < 7.0"},
+        "dynamodb": {"hashicorp/aws": ">= 6.0, < 7.0"},
+        "lambda": {"hashicorp/aws": ">= 6.0, < 7.0", "hashicorp/archive": ">= 2.8, < 3.0"},
+    }
+    modules = {path.name for path in (ROOT / "infra/modules").iterdir() if path.is_dir()}
+    assert modules == set(expected), f"infra/modules: {sorted(modules)}"
+    for name, providers in expected.items():
+        versions = ROOT / "infra/modules" / name / "versions.tf"
+        assert versions.exists(), f"{versions.relative_to(ROOT)} is missing"
+        ranges = dict(
+            re.findall(
+                r'source\s*=\s*"(hashicorp/\w+)"\s*\n\s*version\s*=\s*"([^"]+)"',
+                versions.read_text(),
+            )
+        )
+        assert ranges == providers, f"infra/modules/{name}/versions.tf: {ranges}"
+
+
+def test_archive_provider_lock_matches_the_exact_pin() -> None:
+    """NFR-07: infra/envs/local pins hashicorp/archive, which builds the Lambda zip, to one exact
+    version, and its committed lock file records that version."""
+    versions_tf = (ROOT / "infra/envs/local/versions.tf").read_text()
+    pins = re.findall(
+        r'source\s*=\s*"hashicorp/archive"\s*\n\s*version\s*=\s*"=\s*(\d+\.\d+\.\d+)"', versions_tf
+    )
+    assert len(pins) == 1, f"infra/envs/local/versions.tf: exact hashicorp/archive pins {pins}"
+    locked = re.findall(
+        r'^provider "registry\.terraform\.io/hashicorp/archive" \{\n\s*version\s*=\s*"([^"]+)"',
+        (ROOT / "infra/envs/local/.terraform.lock.hcl").read_text(),
+        re.MULTILINE,
+    )
+    assert locked == pins, f"lock file records {locked}, versions.tf pins {pins}"
 
 
 def test_tflint_aws_plugin_is_pinned() -> None:
@@ -223,6 +276,29 @@ def test_tflint_hook_installs_plugins_in_the_ignored_repository_directory() -> N
     assert token == "${{ secrets.GITHUB_TOKEN }}", token
 
 
+def test_checkov_hook_is_pinned() -> None:
+    """NFR-07: Checkov runs as a pre-commit hook pinned to one release. NFR-04: it scans the
+    Terraform framework only, leaves out .terraform and .tflint.d, and fails on any failed check
+    (no soft fail); the hook's own entry already holds `-d .`, so the arguments add no directory."""
+    pre_commit = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    repos = [
+        repo
+        for repo in pre_commit["repos"]
+        if repo["repo"] == "https://github.com/bridgecrewio/checkov"
+    ]
+    assert len(repos) == 1, f"{len(repos)} checkov repos"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", repos[0]["rev"]), repos[0]["rev"]
+    hooks = repos[0]["hooks"]
+    assert [hook["id"] for hook in hooks] == ["checkov"], hooks
+    args = hooks[0].get("args", [])
+    pairs = list(zip(args, args[1:], strict=False))
+    assert ("--framework", "terraform") in pairs, args
+    assert ("--skip-path", ".terraform") in pairs, args
+    assert ("--skip-path", ".tflint.d") in pairs, args
+    forbidden = {"--soft-fail", "--soft-fail-on", "-d", "--directory"}
+    assert not forbidden & {arg.split("=")[0] for arg in args}, args
+
+
 def test_actions_are_pinned_to_one_commit_everywhere() -> None:
     """NFR-07: every action in both workflows is pinned to a full commit SHA, the same one wherever
     it is used."""
@@ -240,6 +316,76 @@ def test_actions_are_pinned_to_one_commit_everywhere() -> None:
         assert len(refs) == 1, f"{action} is pinned to several commits: {sorted(refs)}"
     for action in ("actions/checkout", "astral-sh/setup-uv"):
         assert used_in.get(action) == {path.name for path in WORKFLOWS}, action
+
+
+# The condition of the Integration tests job: pull requests from forks receive no secrets (D14).
+SAME_REPOSITORY_ONLY = (
+    "github.event_name != 'pull_request' || "
+    "github.event.pull_request.head.repo.full_name == github.repository"
+)
+
+
+def test_lstk_version_agrees_everywhere() -> None:
+    """NFR-07: one lstk version in ci.yml (LSTK_VERSION), the install commands of docs/SETUP.md and
+    the NFR-07 note; the Integration tests job installs that release from LSTK_VERSION and checks it
+    against the release checksums, failing when the archive is not listed."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    ci = workflow["env"]["LSTK_VERSION"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", ci), ci
+    setup_text = (ROOT / "docs/SETUP.md").read_text()
+    setup = set(
+        re.findall(r"gh release download v(\d+\.\d+\.\d+) --repo localstack/lstk", setup_text)
+    )
+    setup |= set(re.findall(r"\blstk_(\d+\.\d+\.\d+)_linux_amd64\b", setup_text))
+    assert len(setup) == 1, f"docs/SETUP.md: lstk versions {sorted(setup)}"
+    note = re.findall(r"`lstk` CLI \((\d+\.\d+\.\d+)", (ROOT / "docs/requirements.md").read_text())
+    assert len(note) == 1, f"docs/requirements.md: lstk versions {note}"
+    versions = {"ci.yml": ci, "docs/SETUP.md": setup.pop(), "docs/requirements.md": note[0]}
+    assert len(set(versions.values())) == 1, f"lstk versions differ: {versions}"
+
+    installs = [
+        step["run"]
+        for step in workflow["jobs"]["integration"]["steps"]
+        if "gh release download" in step.get("run", "")
+    ]
+    assert len(installs) == 1, f"{len(installs)} lstk install steps in the Integration tests job"
+    script = installs[0]
+    assert '"v${LSTK_VERSION}"' in script, script
+    assert "lstk_${LSTK_VERSION}_linux_amd64" in script, script
+    assert "sha256sum --check --strict" in script, script
+    assert "--ignore-missing" not in script, script
+
+
+def test_localstack_token_reaches_the_make_up_step_only() -> None:
+    """D14: the LocalStack CI auth token, a repository secret, is set in the env of one step only,
+    the `make up` step of the Integration tests job; that job is skipped for pull requests from
+    forks and is never allowed to fail silently."""
+    reference = "secrets.LOCALSTACK_AUTH_TOKEN"
+    counts = {path.name: path.read_text().count(reference) for path in WORKFLOWS}
+    assert sum(counts.values()) == 1, counts
+
+    carriers = []
+    for path in WORKFLOWS:
+        workflow = yaml.safe_load(path.read_text())
+        assert "LOCALSTACK_AUTH_TOKEN" not in workflow.get("env", {}), path.name
+        for job_id, job in workflow["jobs"].items():
+            assert "LOCALSTACK_AUTH_TOKEN" not in job.get("env", {}), f"{path.name}: {job_id}"
+            for step in job.get("steps", []):
+                assert "LOCALSTACK_AUTH_TOKEN" not in step.get("run", ""), f"{path.name}: {step}"
+                if "LOCALSTACK_AUTH_TOKEN" in step.get("env", {}):
+                    carriers.append((path.name, job_id, step))
+    assert len(carriers) == 1, carriers
+    workflow_name, job_id, step = carriers[0]
+    assert (workflow_name, job_id) == ("ci.yml", "integration"), carriers[0]
+    assert step["run"] == "make up", step
+    assert step["env"]["LOCALSTACK_AUTH_TOKEN"] == "${{ secrets.LOCALSTACK_AUTH_TOKEN }}", step
+
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["integration"]
+    assert job.get("if") == SAME_REPOSITORY_ONLY, job.get("if")
+    assert "continue-on-error" not in job, job
+    runs = [step.get("run") for step in job["steps"]]
+    assert "make test-int" in runs, runs
+    assert runs.index("make up") < runs.index("make test-int"), runs
 
 
 def test_simulator_image_data_directory_is_root_owned_and_runs_as_nonroot() -> None:
@@ -270,6 +416,7 @@ def test_dockerignore_is_an_allowlist_of_the_image_inputs() -> None:
         "pyproject.toml",
         "uv.lock",
         "simulator/pyproject.toml",
+        "pipeline/pyproject.toml",
         "simulator/src/",
         "simulator/catalogue.yaml",
         "simulator/config/",
@@ -310,6 +457,55 @@ def test_every_build_context_copy_is_allowed_and_an_image_input() -> None:
         assert source in inputs, f"COPY {source}: not in IMAGE_INPUTS"
 
 
+def test_image_build_sees_every_workspace_member_but_only_the_simulator_code() -> None:
+    """uv needs every workspace member's pyproject.toml to discover the workspace, and --locked
+    validates the lock for all members (uv docs, Docker guide, "Intermediate layers in
+    workspaces"). So each member's pyproject.toml is copied before the first `uv sync`, let in by
+    .dockerignore and listed in IMAGE_INPUTS; nothing else of a member other than the simulator
+    enters the build. The members come from the root pyproject.toml, not from the Dockerfile."""
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    members = root["tool"]["uv"]["workspace"]["members"]
+    # Precondition: no member passes by vacuity.
+    assert members == ["simulator", "pipeline"], members
+    allowed = {
+        line.strip()[1:].rstrip("/")
+        for line in (ROOT / ".dockerignore").read_text().splitlines()
+        if line.strip().startswith("!")
+    }
+    makefile = (ROOT / "Makefile").read_text()
+    match = re.search(r"^IMAGE_INPUTS := ((?:.*\\\n)*.*)$", makefile, re.MULTILINE)
+    assert match, "IMAGE_INPUTS is not defined in the Makefile"
+    inputs = set(match[1].replace("\\\n", " ").split())
+    lines = (ROOT / "simulator.Dockerfile").read_text().splitlines()
+    first_copy: dict[str, int] = {}
+    for number, line in enumerate(lines):
+        if re.match(r"COPY\s+(?!--from)", line):
+            for source in line.split()[1:-1]:
+                if not source.startswith("--"):
+                    first_copy.setdefault(source.rstrip("/"), number)
+    first_sync = next(
+        number
+        for number, line in enumerate(lines)
+        if "uv sync" in line and not line.lstrip().startswith("#")
+    )
+    for member in members:
+        pyproject = f"{member}/pyproject.toml"
+        assert pyproject in first_copy, f"{pyproject} is not copied from the build context"
+        assert first_copy[pyproject] < first_sync, f"{pyproject} is copied after the first uv sync"
+        assert pyproject in allowed, f"{pyproject}: no .dockerignore exception lets it in"
+        assert pyproject in inputs, f"{pyproject}: not in IMAGE_INPUTS"
+    for member in members:
+        if member == "simulator":
+            continue
+        code = [
+            source
+            for source in first_copy
+            if (source == member or source.startswith(f"{member}/"))
+            and source != f"{member}/pyproject.toml"
+        ]
+        assert not code, f"COPY of {member} beyond its pyproject.toml: {code}"
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -319,6 +515,7 @@ def test_every_build_context_copy_is_allowed_and_an_image_input() -> None:
         "infra/envs/local/terraform.tfstate.backup",
         "infra/envs/local/.terraform/providers",
         "infra/envs/local/localstack_providers_override.tf",
+        "infra/envs/local/build/vtda-ingest.zip",
         "infra/envs/aws-demo/demo.tfvars",
         "certs/vehicle-001.pem",
         "certs/vehicle-001.key",

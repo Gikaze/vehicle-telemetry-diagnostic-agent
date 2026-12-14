@@ -30,10 +30,14 @@ RUN uv python install "${PYTHON_VERSION}" \
  && for path in "$@"; do [ -e "$path" ] || { echo "not found: $path" >&2; exit 1; }; done \
  && rm -r -- "$@"
 WORKDIR /src
-# Layer 1: the runtime dependencies only, from the lock. The workspace pyproject.toml files come
-# with it: uv needs them to resolve the vtda-simulator member.
+# Layer 1: the runtime dependencies only, from the lock. Every workspace member's pyproject.toml
+# comes with it: uv discovers the workspace from them and, in layer 2, --locked validates the lock
+# for all members (uv docs, Docker guide, "Intermediate layers in workspaces"). Only the
+# simulator's code is copied; vtda-pipeline is not a dependency of vtda-simulator, so it is not
+# installed.
 COPY pyproject.toml uv.lock ./
 COPY simulator/pyproject.toml simulator/pyproject.toml
+COPY pipeline/pyproject.toml pipeline/pyproject.toml
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-workspace --no-dev --no-editable \
         --package vtda-simulator --python "${PYTHON_VERSION}"

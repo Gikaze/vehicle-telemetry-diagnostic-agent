@@ -5,6 +5,7 @@ requires-python = "==3.12.*"
 [manifest]
 members = [
     "vehicle-telemetry-diagnostic-agent",
+    "vtda-pipeline",
     "vtda-simulator",
 ]
 
@@ -536,11 +537,13 @@ name = "vehicle-telemetry-diagnostic-agent"
 version = "0.2.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "vtda-pipeline" },
     { name = "vtda-simulator" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "boto3" },
     { name = "hypothesis" },
     { name = "jsonschema" },
     { name = "matplotlib" },
@@ -550,10 +553,14 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vtda-simulator", editable = "simulator" }]
+requires-dist = [
+    { name = "vtda-pipeline", editable = "pipeline" },
+    { name = "vtda-simulator", editable = "simulator" },
+]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "boto3", specifier = ">=1.43.124" },
     { name = "hypothesis", specifier = ">=6.168.5" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "matplotlib", specifier = ">=3.11.2" },
@@ -561,6 +568,11 @@ dev = [
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "ruff", specifier = ">=0.16.10" },
 ]
+
+[[package]]
+name = "vtda-pipeline"
+version = "0.2.0"
+source = { editable = "pipeline" }
 
 [[package]]
 name = "vtda-simulator"

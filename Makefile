@@ -27,7 +27,8 @@ SUMMARY ?=
 # make image: the files the simulator image is built from (the .dockerignore allowlist, the
 # Dockerfile and the allowlist itself), which must be committed so the revision label is true.
 IMAGE_INPUTS := simulator.Dockerfile .dockerignore pyproject.toml uv.lock simulator/pyproject.toml \
-	simulator/src simulator/catalogue.yaml simulator/config simulator/scenarios simulator/schema
+	pipeline/pyproject.toml simulator/src simulator/catalogue.yaml simulator/config \
+	simulator/scenarios simulator/schema
 
 help: ## Show available targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -36,7 +37,7 @@ setup: ## Install dependencies (uv sync) and the git hooks
 	uv sync --locked
 	pre-commit install
 
-lint: ## Run all linters: ruff, terraform fmt, tflint, hadolint, gitleaks, file hygiene
+lint: ## Run all linters: ruff, terraform fmt, tflint, hadolint, checkov, gitleaks, file hygiene
 	pre-commit run --all-files
 
 schema: ## Regenerate the telemetry JSON Schema from simulator/catalogue.yaml

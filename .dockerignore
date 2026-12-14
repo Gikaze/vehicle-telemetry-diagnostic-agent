@@ -7,6 +7,7 @@
 !pyproject.toml
 !uv.lock
 !simulator/pyproject.toml
+!pipeline/pyproject.toml
 # The simulator package (second sync layer).
 !simulator/src/
 # The data files under SIM_HOME.
