@@ -9,8 +9,10 @@
   failed check raises InvalidRecord naming the field, never the payload;
 - sort_key: the message identity of the simulator spec (section 5) as the table's sort key:
   M#<window_start> for a periodic message, E#<window_start>#<trigger.signal> for an event,
-  E#<window_start>#dtcs#<code> for a DTC event. window_start has one fixed form (UTC, whole
-  milliseconds), so the lexical order of a vehicle's keys is their time order;
+  E#<window_start>#dtcs#<code> for a DTC event. window_start has one fixed-width form (ISO 8601
+  UTC, whole milliseconds), so within one prefix (M# or E#) the lexical order of a vehicle's keys
+  is their time order; every E# key sorts before every M# key, so a time-ordered read stays
+  inside one prefix (begins_with);
 - item: the message's own fields, plus sk, payload_sha256 (hex SHA-256 of the record's bytes as
   received) and ingested_at (UTC, milliseconds).
 """

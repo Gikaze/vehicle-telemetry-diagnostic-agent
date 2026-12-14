@@ -1,5 +1,5 @@
 """Item keys and content (D3, D7): the sort key of each message kind, distinct keys for events at
-one step, lexical order of the keys as time order, and the fields added to the stored item.
+one step, lexical order of periodic keys as time order, and the fields added to the stored item.
 
 Expected keys are written here from the simulator spec (section 5, message identity) and the issue's
 key design: M#<window_start>, E#<window_start>#<trigger.signal>, E#<window_start>#dtcs#<code>.
