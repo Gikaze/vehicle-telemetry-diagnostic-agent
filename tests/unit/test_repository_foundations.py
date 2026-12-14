@@ -416,6 +416,7 @@ def test_dockerignore_is_an_allowlist_of_the_image_inputs() -> None:
         "pyproject.toml",
         "uv.lock",
         "simulator/pyproject.toml",
+        "pipeline/pyproject.toml",
         "simulator/src/",
         "simulator/catalogue.yaml",
         "simulator/config/",
@@ -454,6 +455,55 @@ def test_every_build_context_copy_is_allowed_and_an_image_input() -> None:
     for source in sorted(sources):
         assert source in allowed, f"COPY {source}: no .dockerignore exception lets it in"
         assert source in inputs, f"COPY {source}: not in IMAGE_INPUTS"
+
+
+def test_image_build_sees_every_workspace_member_but_only_the_simulator_code() -> None:
+    """uv needs every workspace member's pyproject.toml to discover the workspace, and --locked
+    validates the lock for all members (uv docs, Docker guide, "Intermediate layers in
+    workspaces"). So each member's pyproject.toml is copied before the first `uv sync`, let in by
+    .dockerignore and listed in IMAGE_INPUTS; nothing else of a member other than the simulator
+    enters the build. The members come from the root pyproject.toml, not from the Dockerfile."""
+    root = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    members = root["tool"]["uv"]["workspace"]["members"]
+    # Precondition: no member passes by vacuity.
+    assert members == ["simulator", "pipeline"], members
+    allowed = {
+        line.strip()[1:].rstrip("/")
+        for line in (ROOT / ".dockerignore").read_text().splitlines()
+        if line.strip().startswith("!")
+    }
+    makefile = (ROOT / "Makefile").read_text()
+    match = re.search(r"^IMAGE_INPUTS := ((?:.*\\\n)*.*)$", makefile, re.MULTILINE)
+    assert match, "IMAGE_INPUTS is not defined in the Makefile"
+    inputs = set(match[1].replace("\\\n", " ").split())
+    lines = (ROOT / "simulator.Dockerfile").read_text().splitlines()
+    first_copy: dict[str, int] = {}
+    for number, line in enumerate(lines):
+        if re.match(r"COPY\s+(?!--from)", line):
+            for source in line.split()[1:-1]:
+                if not source.startswith("--"):
+                    first_copy.setdefault(source.rstrip("/"), number)
+    first_sync = next(
+        number
+        for number, line in enumerate(lines)
+        if "uv sync" in line and not line.lstrip().startswith("#")
+    )
+    for member in members:
+        pyproject = f"{member}/pyproject.toml"
+        assert pyproject in first_copy, f"{pyproject} is not copied from the build context"
+        assert first_copy[pyproject] < first_sync, f"{pyproject} is copied after the first uv sync"
+        assert pyproject in allowed, f"{pyproject}: no .dockerignore exception lets it in"
+        assert pyproject in inputs, f"{pyproject}: not in IMAGE_INPUTS"
+    for member in members:
+        if member == "simulator":
+            continue
+        code = [
+            source
+            for source in first_copy
+            if (source == member or source.startswith(f"{member}/"))
+            and source != f"{member}/pyproject.toml"
+        ]
+        assert not code, f"COPY of {member} beyond its pyproject.toml: {code}"
 
 
 @pytest.mark.parametrize(
