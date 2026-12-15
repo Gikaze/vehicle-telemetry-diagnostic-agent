@@ -12,7 +12,7 @@ INGEST_IAM = ROOT / "infra/modules/lambda/iam.tf"
 
 HEADER_FIELD = re.compile(r"^- \*\*([A-Za-z ]+):\*\* (.+)$", re.MULTILINE)
 README_LINK = re.compile(r"\[([^\]]+)\]\((docs/decisions/[^)]+)\)")
-ACTION = re.compile(r"\b((?:kinesis|logs|kms|dynamodb):[A-Za-z]+)\b")
+ACTION = re.compile(r"\b((?:kinesis|logs|kms|dynamodb|sqs):[A-Za-z]+)\b")
 
 
 def _records() -> list[Path]:
@@ -97,9 +97,9 @@ def test_decision_record_reviews_the_ingest_policy_as_written() -> None:
     comment = re.search(r"Not granted:(.*?)\n(?!#)", terraform, re.DOTALL)
     assert comment, f"{INGEST_IAM.relative_to(ROOT)}: no 'Not granted:' comment"
     left_out = set(ACTION.findall(comment[1]))
-    # Preconditions: the policy of D11 (eight actions) and the five actions it leaves out.
-    assert len(granted) == 8, sorted(granted)
-    assert len(left_out) == 5, sorted(left_out)
+    # Preconditions: the nine actions of the policy and the seven it leaves out, all read.
+    assert len(granted) == 9, sorted(granted)
+    assert len(left_out) == 7, sorted(left_out)
     both = granted & left_out
     assert not both, f"iam.tf grants actions its comment lists as not granted: {sorted(both)}"
 

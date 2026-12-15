@@ -71,7 +71,7 @@ pipeline/        Lambda processor and anomaly rules (FR-04..07, FR-19); uv works
                  no runtime dependency
 agent/           RAG diagnostic agent, tools, ingestion, Streamlit UI (FR-08..15)
 agent/corpus/    Synthetic technical documentation (Markdown)
-infra/modules/   Terraform modules (kinesis, lambda, dynamodb, iot, observability)
+infra/modules/   Terraform modules (kinesis, lambda, dynamodb, sqs, iot, observability)
 infra/envs/      local/ (LocalStack) and aws-demo/ (real AWS, human-operated)
 observability/   Prometheus config, Grafana dashboards (JSON)
 evaluation/      Reference Q&A datasets and model benchmark

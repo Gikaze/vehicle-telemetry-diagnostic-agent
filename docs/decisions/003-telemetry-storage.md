@@ -111,7 +111,8 @@ The accepted trade-off is that a query across vehicles is not served by the key.
 ### Access policy of `vtda-ingest` (NFR-04 review)
 
 The function has its own role, trusted by `lambda.amazonaws.com` only, with one inline policy
-(`infra/modules/lambda/iam.tf`). Each action is scoped to the function's own log group, the stream or the table.
+(`infra/modules/lambda/iam.tf`). Each action is scoped to the function's own log group, the stream, the
+table or the dead-letter queue.
 
 | Action | Resource | Why it is needed |
 | --- | --- | --- |
@@ -123,6 +124,7 @@ The function has its own role, trusted by `lambda.amazonaws.com` only, with one 
 | `kinesis:GetShardIterator` | the stream | same page |
 | `kinesis:ListShards` | the stream | same page |
 | `dynamodb:PutItem` | the table | the conditional write, the only call the function makes |
+| `sqs:SendMessage` | the dead-letter queue | Lambda sends the mapping's failure records with the function's role ([on-failure destinations](https://docs.aws.amazon.com/lambda/latest/dg/kinesis-on-failure-destination.html)) |
 
 | Action | Basis |
 | --- | --- |
@@ -131,6 +133,8 @@ The function has its own role, trusted by `lambda.amazonaws.com` only, with one 
 | `logs:CreateLogGroup` | Terraform creates the log group. The [Lambda logging page](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html) lists this action among the permissions to upload logs, so leaving it out is a choice that the AWS smoke test checks |
 | `kms:Decrypt` | The stream is encrypted with the AWS managed key, which needs no custom IAM permission ([Kinesis and KMS](https://docs.aws.amazon.com/streams/latest/dev/permissions-user-key-KMS.html)) |
 | `dynamodb:GetItem` | The [DynamoDB actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazondynamodb.html) list no other action for PutItem; the stored item comes back in the PutItem error |
+| `sqs:GetQueueAttributes` | The on-failure destinations page asks only for `sqs:SendMessage` on an SQS queue; the AWS smoke test checks it |
+| `sqs:GetQueueUrl` | Same page; the queue's URL is configuration |
 
 The item that `ALL_OLD` returns is the function's own data, from the table it may already write. Checkov checks the
 Terraform in `make lint` and the CI Lint job. LocalStack does not enforce IAM; the AWS smoke test later in M2

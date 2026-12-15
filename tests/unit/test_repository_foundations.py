@@ -191,6 +191,7 @@ def test_aws_provider_lock_matches_the_exact_pin() -> None:
         "kinesis": {"hashicorp/aws": ">= 6.0, < 7.0"},
         "dynamodb": {"hashicorp/aws": ">= 6.0, < 7.0"},
         "lambda": {"hashicorp/aws": ">= 6.0, < 7.0", "hashicorp/archive": ">= 2.8, < 3.0"},
+        "sqs": {"hashicorp/aws": ">= 6.0, < 7.0"},
     }
     modules = {path.name for path in (ROOT / "infra/modules").iterdir() if path.is_dir()}
     assert modules == set(expected), f"infra/modules: {sorted(modules)}"

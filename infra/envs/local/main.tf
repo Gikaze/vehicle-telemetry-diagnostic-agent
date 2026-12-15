@@ -10,6 +10,12 @@ module "dynamodb" {
   name = "vtda-telemetry"
 }
 
+module "dlq" {
+  source = "../../modules/sqs"
+
+  name = "vtda-ingest-dlq"
+}
+
 module "ingest" {
   source = "../../modules/lambda"
 
@@ -20,4 +26,6 @@ module "ingest" {
   stream_arn = module.kinesis.arn
   table_name = module.dynamodb.name
   table_arn  = module.dynamodb.arn
+  dlq_url    = module.dlq.url
+  dlq_arn    = module.dlq.arn
 }
