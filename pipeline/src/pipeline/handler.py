@@ -28,6 +28,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from decimal import DecimalException
 from typing import Any, Literal, TextIO
 
 import boto3
@@ -35,7 +36,7 @@ import botocore
 from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
-from pipeline.message import check, ingested_at_now, item, parse
+from pipeline.message import InvalidRecord, check, ingested_at_now, item, parse
 
 NAMESPACE = "VTDA/Pipeline"
 CONDITION = "attribute_not_exists(vehicle_id)"
@@ -101,6 +102,15 @@ def emf_line(counts: Counts, function_name: str, timestamp_ms: int) -> dict[str,
     }
 
 
+def attribute_values(received: dict[str, Any], serializer: TypeSerializer) -> dict[str, Any]:
+    """The item as DynamoDB's typed attribute values; InvalidRecord if a number does not convert
+    (more than 38 significant digits, or an exponent out of boto3's range)."""
+    try:
+        return {name: serializer.serialize(value) for name, value in received.items()}
+    except DecimalException as error:
+        raise InvalidRecord(f"a number does not convert: {error.__class__.__name__}") from None
+
+
 class Ingestor:
     """Writes the records of one invocation to `table` with `client`."""
 
@@ -124,10 +134,11 @@ class Ingestor:
             message = parse(data)
             check(message)
             received = item(message, data, ingested_at_now(self.now()))
+            values = attribute_values(received, self.serializer)
             try:
                 self.client.put_item(
                     TableName=self.table,
-                    Item={name: self.serializer.serialize(v) for name, v in received.items()},
+                    Item=values,
                     ConditionExpression=CONDITION,
                     ReturnValuesOnConditionCheckFailure="ALL_OLD",
                 )

@@ -3,7 +3,10 @@
 - parse: a record's bytes to a dict, numbers with a fraction or exponent read as Decimal, so a
   stored number has the published decimal value, never a binary float's. DynamoDB keeps a number's
   value, up to 38 digits of precision, not its text: "Leading and trailing zeroes are trimmed"
-  (DynamoDB developer guide, data types), so 10.0 may come back as 10;
+  (DynamoDB developer guide, data types), so 10.0 may come back as 10. Bytes that are not readable
+  JSON, a string that is not valid UTF-8 and values nested more than MAX_NESTING levels deep raise
+  InvalidRecord: such a record can never be stored. Item size, key length and the range of numbers
+  are left to DynamoDB;
 - check: only the fields the key and the item need (message_type, schema_version, vehicle_id, seq,
   window_start, and an event's trigger); full schema validation stays in the simulator tests. A
   failed check raises InvalidRecord naming the field, never the payload;
@@ -21,7 +24,7 @@ import datetime
 import hashlib
 import json
 import re
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from typing import Any
 
 MESSAGE_TYPES = ("periodic", "event")
@@ -29,10 +32,14 @@ SCHEMA_VERSION = 1
 # The time stamp form of the spec (section 5): ISO 8601 UTC in whole milliseconds.
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
 DTC_SIGNAL = "dtcs"
+# "DynamoDB supports nested attributes up to 32 levels deep" (developer guide, constraints). The
+# message is the item, level 0; a list or a map that is the value of one of its fields is level 1.
+MAX_NESTING = 32
 
 
 class InvalidRecord(ValueError):
-    """A record the function cannot key: not a JSON object, or a field the key needs is wrong."""
+    """A record the function cannot key or store: not a JSON object, a field the key needs is wrong,
+    or a value that has no DynamoDB form."""
 
 
 def _refuse_constant(name: str) -> None:
@@ -41,14 +48,41 @@ def _refuse_constant(name: str) -> None:
     raise InvalidRecord(f"the record holds {name}, which is not a JSON number")
 
 
+def _refuse_unstorable(message: dict[str, Any]) -> None:
+    """InvalidRecord if a string or an object key has no UTF-8 form (a lone surrogate, which
+    json.loads accepts) or if values are nested more than MAX_NESTING levels deep. One walk over
+    the whole message, without recursion, so the result does not depend on the Python stack."""
+    pending: list[tuple[Any, int]] = [(message, 0)]  # a value, and its level if it is a container
+    while pending:
+        value, level = pending.pop()
+        if isinstance(value, str):
+            try:
+                value.encode()
+            except UnicodeEncodeError:
+                raise InvalidRecord("a string of the record is not valid UTF-8") from None
+        elif isinstance(value, dict | list):
+            if level > MAX_NESTING:
+                raise InvalidRecord(f"values are nested more than {MAX_NESTING} levels deep")
+            if isinstance(value, dict):
+                pending.extend((key, level) for key in value)
+                value = value.values()
+            pending.extend((child, level + 1) for child in value)
+
+
 def parse(data: bytes) -> dict[str, Any]:
     """The record's JSON object, numbers with a fraction or exponent as Decimal."""
     try:
         message = json.loads(data, parse_float=Decimal, parse_constant=_refuse_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise InvalidRecord(f"the record is not JSON: {error.__class__.__name__}") from None
+    except InvalidRecord:  # from _refuse_constant; a ValueError too, so it must come first
+        raise
+    except (ValueError, DecimalException, RecursionError) as error:
+        # ValueError: malformed JSON or UTF-8, or an integer over Python's conversion limit.
+        raise InvalidRecord(
+            f"the record is not readable JSON: {error.__class__.__name__}"
+        ) from None
     if not isinstance(message, dict):
         raise InvalidRecord("the record is not a JSON object")
+    _refuse_unstorable(message)
     return message
 
 

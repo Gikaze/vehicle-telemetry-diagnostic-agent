@@ -1,8 +1,13 @@
-"""Ingestion checks (D9) and number parsing (D7).
+"""Ingestion checks, number parsing, and the records that can never be stored.
 
 The function checks only the fields it needs to build the key and the item; each check refuses a
 bad value with InvalidRecord naming the field. Numbers are read as their published decimal values,
 never as binary floats. Full schema validation stays in the simulator tests.
+
+A record that cannot be read as JSON, holds a string that is not valid UTF-8, is nested more than
+32 levels deep or holds a number that does not convert raises InvalidRecord too (issue #22, D3).
+Levels are counted from the message's attributes: a list or a map that is the value of a top-level
+field is level 1. Item size, key length and the range of numbers that convert are left to DynamoDB.
 """
 
 import copy
@@ -12,6 +17,7 @@ from typing import Any
 import pytest
 from boto3.dynamodb.types import TypeSerializer
 
+from pipeline.handler import attribute_values
 from pipeline.message import InvalidRecord, check, parse
 
 PERIODIC: dict[str, Any] = {
@@ -111,8 +117,96 @@ def test_a_record_that_is_not_a_json_object_is_refused(data: bytes) -> None:
 def test_nan_and_infinity_are_refused(data: bytes) -> None:
     """The spec has no NaN in a message, and Python's json module would read these constants as
     binary floats."""
-    with pytest.raises(InvalidRecord):
+    with pytest.raises(InvalidRecord, match="not a JSON number"):
         parse(data)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"x":1e99999999999999999999}',
+        b'{"x":' + b"1" * 4301 + b"}",
+        b'{"x":' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+    ],
+    ids=["exponent-python-cannot-read", "4301-digit-integer", "nested-100000-deep"],
+)
+def test_json_that_python_cannot_read_is_refused(data: bytes) -> None:
+    """decimal.InvalidOperation, ValueError and RecursionError, all raised inside json.loads."""
+    with pytest.raises(InvalidRecord, match="not readable JSON"):
+        parse(data)
+
+
+def nested(kind: str, levels: int) -> bytes:
+    """A message whose field x holds `levels` containers, one inside the other."""
+    pairs = {"list": [(b"[", b"]")], "map": [(b'{"a":', b"}")]}
+    pairs["mixed"] = pairs["list"] + pairs["map"]
+    chosen = [pairs[kind][i % len(pairs[kind])] for i in range(levels)]
+    opening = b"".join(start for start, _ in chosen)
+    closing = b"".join(end for _, end in reversed(chosen))
+    return b'{"x":' + opening + b"1" + closing + b"}"
+
+
+@pytest.mark.parametrize("kind", ["list", "map", "mixed"])
+def test_values_nested_32_levels_deep_are_accepted(kind: str) -> None:
+    assert "x" in parse(nested(kind, 32))
+
+
+@pytest.mark.parametrize("levels", [33, 2000])
+@pytest.mark.parametrize("kind", ["list", "map", "mixed"])
+def test_values_nested_deeper_than_32_levels_are_refused(kind: str, levels: int) -> None:
+    """2000 levels are beyond Python's default recursion limit: the check itself uses none."""
+    with pytest.raises(InvalidRecord, match="more than 32 levels"):
+        parse(nested(kind, levels))
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"x":"\\ud800"}',
+        b'{"x":[{"a":"\\udfff"}]}',
+        b'{"x":"\xed\xa0\x80"}',
+        b'{"\\ud800":1}',
+        b'{"x":[{"\\udfff":1}]}',
+    ],
+    ids=["value", "nested-value", "raw-bytes", "key", "nested-key"],
+)
+def test_a_string_that_is_not_valid_utf8_is_refused(data: bytes) -> None:
+    """A lone surrogate, which json.loads accepts, escaped or as raw bytes."""
+    with pytest.raises(InvalidRecord, match="not valid UTF-8"):
+        parse(data)
+
+
+def test_text_beyond_ascii_is_accepted() -> None:
+    """A surrogate pair is one character, and has a UTF-8 form."""
+    assert parse(b'{"x":"\\ud83d\\ude00 \xc3\xa9"}') == {"x": "\U0001f600 \u00e9"}
+
+
+def test_the_error_never_quotes_the_record() -> None:
+    with pytest.raises(InvalidRecord) as caught:
+        parse(b'{"SECRET\\ud800":1}')
+    assert "SECRET" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "number",
+    [b"1" * 39, b"1" + b"0" * 39, b"1e999", b"1e-999", b"0e999"],
+    ids=["39-digits", "40-digits-ending-in-zeros", "1e999", "1e-999", "0e999"],
+)
+def test_a_number_that_does_not_convert_is_refused(number: bytes) -> None:
+    """Too many digits, too large, too small, and a zero with an out-of-range exponent: boto3's
+    decimal context raises a different exception for each."""
+    received = parse(b'{"x":' + number + b"}")
+    with pytest.raises(InvalidRecord, match="does not convert"):
+        attribute_values(received, TypeSerializer())
+
+
+@pytest.mark.parametrize(
+    ("number", "sent"), [(b"1" * 38, "1" * 38), (b"1e126", "1E+126")], ids=["38-digits", "1e126"]
+)
+def test_a_number_that_converts_is_left_to_dynamodb(number: bytes, sent: str) -> None:
+    """1e126 is above DynamoDB's documented range: the service refuses it, not this function."""
+    received = parse(b'{"x":' + number + b"}")
+    assert attribute_values(received, TypeSerializer()) == {"x": {"N": sent}}
 
 
 def test_numbers_are_read_as_the_published_decimals() -> None:
