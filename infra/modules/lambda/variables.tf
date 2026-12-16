@@ -45,13 +45,13 @@ variable "maximum_retry_attempts" {
 }
 
 variable "memory_size" {
-  description = "Memory in MB. 128, the minimum: the code is I/O-bound (one PutItem per record) and the zip holds no dependency beyond the runtime's boto3."
+  description = "Memory in MB. 128, the minimum: the code is I/O-bound (one PutItem per record, one SendMessage per rejected record) and the zip holds no dependency beyond the runtime's boto3."
   type        = number
   default     = 128
 }
 
 variable "timeout" {
-  description = "Timeout in seconds. 30: the 3 s default leaves no margin for a cold start plus up to batch_size sequential PutItem calls; a timed-out batch is retried, which the conditional write makes harmless."
+  description = "Timeout in seconds. 30: the 3 s default leaves no margin for a cold start plus up to batch_size sequential PutItem calls and one SendMessage per rejected record; a timed-out batch is retried, which the conditional write makes harmless for the table and which may send a message to the queue twice."
   type        = number
   default     = 30
 }

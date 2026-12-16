@@ -123,8 +123,8 @@ table or the dead-letter queue.
 | `kinesis:GetRecords` | the stream | same page |
 | `kinesis:GetShardIterator` | the stream | same page |
 | `kinesis:ListShards` | the stream | same page |
-| `dynamodb:PutItem` | the table | the conditional write, the only call the function makes |
-| `sqs:SendMessage` | the dead-letter queue | Lambda sends the mapping's failure records with the function's role ([on-failure destinations](https://docs.aws.amazon.com/lambda/latest/dg/kinesis-on-failure-destination.html)) |
+| `dynamodb:PutItem` | the table | the conditional write, the only DynamoDB call the function makes |
+| `sqs:SendMessage` | the dead-letter queue | the function sends each record it rejects, and Lambda sends the mapping's failure records with the function's role ([on-failure destinations](https://docs.aws.amazon.com/lambda/latest/dg/kinesis-on-failure-destination.html)) |
 
 | Action | Basis |
 | --- | --- |
@@ -143,7 +143,7 @@ checks this policy on real AWS.
 ## Consequences
 
 - **Positive:**
-  - One call per record, with no read before it.
+  - One DynamoDB call per record, with no read before it.
   - No request cost while idle: only the stored data is billed.
   - The same code and the same table definition run on LocalStack and on AWS.
 - **Negative / accepted trade-offs:**
