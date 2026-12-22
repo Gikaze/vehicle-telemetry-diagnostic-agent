@@ -1,13 +1,15 @@
 """Shared helpers of the ingestion integration tests: the vehicles each test owns, guarded
-LocalStack clients, the simulated runs a test publishes, and reads of a vehicle's items of one
-start date.
+LocalStack clients, the simulated runs a test publishes, reads of a vehicle's items of one start
+date, and the dead-letter queue's messages about one record.
 
 Isolation: the table persists across tests and reruns, and a vehicle's `seq` restarts at 0 on every
 run. Each test file therefore publishes only its own vehicles (VEHICLES_BY_TEST, disjoint, checked
-in test_local_ingestion_stack.py) and reads only their items of its own start date. The idempotence
-and latency tests, which must see new items on every run, take a new start date each time (run_date)
-and check first that none of their items is stored yet; the end-to-end and latest-measurements tests
-use fixed dates, so a rerun finds their items already stored, as duplicates of the same bytes.
+in test_local_ingestion_stack.py) and reads only their items of its own start date. The idempotence,
+latency and errors tests, which must see new items on every run, take a new start date each time
+(run_date) and check first that none of their items is stored yet; the end-to-end and
+latest-measurements tests use fixed dates, so a rerun finds their items already stored, as
+duplicates of the same bytes. The queue persists too: a test takes only the messages about bytes it
+published on this run (take_messages), and never purges the queue.
 
 Expected keys are written here from the message identity of the simulator spec (section 5) and the
 key design of issue #20 (D3), not imported from the pipeline package under test.
@@ -43,7 +45,7 @@ TABLE_NAME = "vtda-telemetry"
 REGION = "eu-central-1"
 STEPS_PER_SECOND = 10
 # The highest vehicle number any test uses; load_fleet numbers vans 1..size.
-FLEET_SIZE = 41
+FLEET_SIZE = 51
 
 # The vehicles each test file publishes, used by no other test. VAN-001 is left to manual runs.
 VEHICLES_BY_TEST: dict[str, tuple[str, ...]] = {
@@ -51,6 +53,7 @@ VEHICLES_BY_TEST: dict[str, tuple[str, ...]] = {
     "test_ingestion_idempotence": ("VAN-021", "VAN-022"),
     "test_latest_measurements_query": ("VAN-031",),
     "test_ingestion_latency": ("VAN-041",),
+    "test_ingestion_errors": ("VAN-051",),
 }
 
 ENVIRON = {
@@ -208,3 +211,27 @@ def stored(dynamodb: Any, vehicle_id: str, date: datetime.date) -> dict[str, dic
     items = query_prefix(dynamodb, vehicle_id, f"M#{day}")
     items += query_prefix(dynamodb, vehicle_id, f"E#{day}")
     return {item["sk"]: item for item in items}
+
+
+def take_messages(sqs: Any, queue_url: str, payload_sha256: str) -> list[dict[str, Any]]:
+    """The bodies of every queue message about the record with this hash. Reads the whole queue,
+    deletes these messages only and makes the others visible again; never purges. Lambda's own
+    failure records have no payload_sha256, so they never match and stay in the queue."""
+    taken: list[dict[str, Any]] = []
+    others: list[str] = []
+    while True:
+        messages = sqs.receive_message(
+            QueueUrl=queue_url, MaxNumberOfMessages=10, VisibilityTimeout=60, WaitTimeSeconds=1
+        ).get("Messages", [])
+        if not messages:
+            break
+        for message in messages:
+            body = json.loads(message["Body"])
+            if body.get("payload_sha256") == payload_sha256:
+                sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"])
+                taken.append(body)
+            else:
+                others.append(message["ReceiptHandle"])
+    for handle in others:
+        sqs.change_message_visibility(QueueUrl=queue_url, ReceiptHandle=handle, VisibilityTimeout=0)
+    return taken

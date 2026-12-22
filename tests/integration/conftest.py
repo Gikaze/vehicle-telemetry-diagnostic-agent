@@ -1,4 +1,5 @@
-"""Fixtures of the integration tests: the outputs of infra/envs/local and a guarded DynamoDB client.
+"""Fixtures of the integration tests: the outputs of infra/envs/local and guarded DynamoDB and SQS
+clients.
 
 Helpers and the vehicles each test owns live in ingestion.py (imported as `ingestion`): a test file
 cannot import from this conftest by name, since tests/conftest.py loads as `conftest` too.
@@ -34,3 +35,8 @@ def outputs() -> dict[str, Any]:
 @pytest.fixture(scope="module")
 def dynamodb() -> Any:
     return client("dynamodb")
+
+
+@pytest.fixture(scope="module")
+def sqs() -> Any:
+    return client("sqs")
