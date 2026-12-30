@@ -151,11 +151,11 @@ checks this policy on real AWS.
     secondary index.
   - **One table holds one fleet history, with no run identifier.** A rerun with the same dates gives duplicates,
     and sequence gaps are per vehicle, not per session.
-  - **On a conflict the first write wins** and the function logs the conflict. What happens to the conflicting
-    record beyond the log is decided with FR-19.
+  - **On a conflict the first write wins** and the function logs the conflict. The conflicting record also
+    goes to the dead-letter queue ([ADR-004](004-ingestion-error-handling.md)).
 - **Follow-up:**
   - The AWS smoke test later in M2: the policy above, `logs:CreateLogGroup` included.
-  - FR-19: processing errors and conflicting records.
+  - Processing errors and conflicting records (FR-19): [ADR-004](004-ingestion-error-handling.md).
   - The vehicle data tool (M5) reads through `latest_measurements`.
 
 ## Business view

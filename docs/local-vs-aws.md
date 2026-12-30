@@ -13,7 +13,8 @@ Developer laptop                                   Developer laptop           AW
 ┌────────────────────────────────────┐             ┌──────────────┐           ┌───────────────────────────┐
 │ Simulator ──► LocalStack           │             │ Simulator ───┼── MQTT ──►│ IoT Core ──► Kinesis      │
 │               (Kinesis, Lambda,    │             │              │           │   ──► Lambda ──► DynamoDB │
-│                DynamoDB, CloudWatch)│             │ Agent ◄──────┼───────────┤   ──► CloudWatch          │
+│                DynamoDB, SQS,      │             │ Agent ◄──────┼───────────┤   ──► SQS (rejected)      │
+│                CloudWatch)         │             │              │           │   ──► CloudWatch          │
 │ Agent ◄── reads LocalStack         │             │ Ollama       │           └───────────────────────────┘
 │ Ollama, Qdrant                     │             │ Qdrant       │
 └────────────────────────────────────┘             └──────────────┘
@@ -36,10 +37,11 @@ only — endpoint, credentials, profile, and the simulator's publisher (Kinesis 
 
 | Limit | Concrete impact | Mitigation |
 | --- | --- | --- |
-| IoT Core not available on the Hobby plan | MQTT connection, certificates, IoT policy and topic rule are never exercised locally | Simulator writes to Kinesis locally; IoT module checked by `terraform validate` and Checkov; exercised on real AWS (smoke test, demo) |
+| IoT Core not available on the Hobby plan | MQTT connection, certificates, IoT policy and topic rule are never exercised locally | Simulator writes to Kinesis locally; IoT module checked by `terraform validate` and Checkov; exercised on real AWS in M7 only |
 | IAM policies not enforced | A policy that is too strict passes locally and fails with `AccessDenied` on AWS | Checkov; IAM Access Analyzer policy validation; smoke test on AWS |
 | No state persistence | Restarting LocalStack wipes all resources, while the local Terraform state still lists them | `make up` starts from a clean state and re-applies; local Terraform state is disposable |
-| Lambda/Kinesis error semantics | On AWS a failing record can block a shard until it expires; batching and retry behaviour is only approximated locally | Designed in from the start (FR-19); verified on AWS |
+| Lambda/Kinesis error semantics | By default, AWS retries a failing record until it expires. Retries are capped here; when they run out, LocalStack discards every record from the failed one on (observed on 2026.9.1), while the AWS docs do not say which records are discarded | The function sends bad records to the dead-letter queue itself (FR-19, [ADR-004](decisions/004-ingestion-error-handling.md)); retries and discarded records observed again in the smoke test |
+| Batch bisection not applied | LocalStack stores `BisectBatchOnFunctionError` but [lists it as not implemented](https://docs.localstack.cloud/aws/services/lambda/#behaviour-coverage), so no local test can show its effect | Left off in this project ([ADR-004](decisions/004-ingestion-error-handling.md)) |
 | Quotas and throttling not emulated | Kinesis shard throughput, DynamoDB capacity and Lambda concurrency never saturate locally | Irrelevant at 100 vehicles; addressed in COST.md for 10k and 100k |
 | Unrealistic latency | NFR-13 measured locally says nothing about AWS | Measured again on AWS; both values published |
 | CloudWatch partially emulated | Metrics and logs work; alarms and dashboards are approximate | Dashboard validated during the demo only |
@@ -50,9 +52,10 @@ only — endpoint, credentials, profile, and the simulator's publisher (Kinesis 
 
 Real AWS is used twice, always followed by `terraform destroy` and a cost check the next day.
 
-**Smoke test — end of M2 (about 30 minutes).** Deploy `aws-demo`, send a few hundred messages from the simulator
-through IoT Core, check that they arrive in DynamoDB and that no `AccessDenied` appears in the Lambda logs, then
-destroy. Goal: catch IAM, IoT and Lambda wiring issues while the code is fresh, instead of at the final demo.
+**Smoke test — end of M2 (about 30 minutes).** Deploy `aws-demo`, publish a few hundred messages from the simulator
+directly to the Kinesis stream, check that they arrive in DynamoDB, that no `AccessDenied` appears in the Lambda logs
+and how failed records are retried and discarded, then destroy. Goal: catch IAM, Lambda wiring and failure handling
+issues while the code is fresh, instead of at the final demo. IoT Core comes with the final demo (M7).
 
 **Final demo — M7.** Full scenario run, recorded video, latency measured on AWS, demo bill reported in COST.md.
 
