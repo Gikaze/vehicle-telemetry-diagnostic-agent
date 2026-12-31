@@ -1,14 +1,18 @@
 """FR-17 against LocalStack: records published twice and out of order leave the stored items as they
 were after one publication in order; a record with a known identity and other bytes leaves the
-stored item unchanged (the first write wins); a message never published shows as a missing seq.
+stored item unchanged (the first write wins) and is found in the dead-letter queue with reason
+conflict, its bytes and the stored hash; a message never published shows as a missing seq.
 
 Run after make up (make test-int). Vehicles VAN-021 and VAN-022 belong to this test only
 (ingestion.VEHICLES_BY_TEST). The start date changes on every run (run_date, base 2050) and the
 test first checks that none of its items exists at that date. So every run publishes sentinels
 that are not yet stored, and waiting for them means the function has processed everything
-published before them: one shard, parallelization factor 1, so batches of a shard in order.
+published before them: one shard, parallelization factor 1, so batches of a shard in order. The
+changed bytes hold the run's date, so the test takes only its own message from the queue.
 """
 
+import base64
+import hashlib
 import json
 from collections import defaultdict
 from typing import Any
@@ -22,6 +26,7 @@ from ingestion import (
     run,
     run_date,
     stored,
+    take_messages,
     vans,
     wait_for,
 )
@@ -47,7 +52,9 @@ def changed_bytes(data: bytes) -> bytes:
     return json.dumps(doc, separators=(",", ":")).encode()
 
 
-def test_duplicates_reordering_and_conflicts_leave_the_items_unchanged(dynamodb: Any) -> None:
+def test_duplicates_reordering_and_conflicts_leave_the_items_unchanged(
+    dynamodb: Any, sqs: Any, outputs: dict[str, Any]
+) -> None:
     date = run_date(2050)
     vehicles = vans(TEST)
     ids = [v.id for v in vehicles]
@@ -113,6 +120,12 @@ def test_duplicates_reordering_and_conflicts_leave_the_items_unchanged(dynamodb:
     wait_for(lambda: all_stored(sentinel_2), WAIT_S, "sentinel 2 in the table")
     target_sk = expected_sk(json.loads(target.data))
     assert stored(dynamodb, CHANGING, date)[target_sk] == first[CHANGING][target_sk]
+    # The conflicting record is in the queue, once: phase B republished the target itself, as
+    # duplicates, which are never sent.
+    messages = take_messages(sqs, outputs["dlq_url"], hashlib.sha256(changed.data).hexdigest())
+    assert [
+        (m["reason"], m["stored_sha256"], base64.b64decode(m["payload_base64"])) for m in messages
+    ] == [("conflict", hashlib.sha256(target.data).hexdigest(), changed.data)]
 
     # The message never published is the only gap of its vehicle.
     seqs = [item["seq"] for item in stored(dynamodb, DROPPING, date).values()]

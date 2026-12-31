@@ -64,10 +64,11 @@ together, and what is only validated on AWS: [docs/local-vs-aws.md](docs/local-v
 | Local AWS emulation | LocalStack (Hobby) driven by `lstk` | [ADR-001](docs/decisions/001-local-aws-emulation.md) |
 | Simulator container image | Distroless cc-debian13 + uv-managed CPython 3.12 | [ADR-002](docs/decisions/002-simulator-container-image.md) |
 | Telemetry storage | DynamoDB, on demand | [ADR-003](docs/decisions/003-telemetry-storage.md) |
-| Vector store | Qdrant vs FAISS | ADR-004 (M4) |
-| Agent orchestration | LangChain vs LangGraph | ADR-005 (M5) |
-| Edge/cloud split | Local inference, cloud ingestion | ADR-006 (M5) |
-| LLM | Local model vs API, by measurement | ADR-007 (M6) |
+| Ingestion errors | Rejected records to SQS, capped retries for the rest | [ADR-004](docs/decisions/004-ingestion-error-handling.md) |
+| Vector store | Qdrant vs FAISS | ADR-005 (M4) |
+| Agent orchestration | LangChain vs LangGraph | ADR-006 (M5) |
+| Edge/cloud split | Local inference, cloud ingestion | ADR-007 (M5) |
+| LLM | Local model vs API, by measurement | ADR-008 (M6) |
 
 ## Project details
 

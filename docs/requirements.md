@@ -28,7 +28,7 @@ requirement → code → test traceability.
 | FR-16 | A YAML signal catalogue (name, unit, range, resolution, source ECU, invalid value) is the single source of truth for the telemetry schema | Schema generated from the catalogue; a test checks every emitted value against it | M1 | Verified | `tests/unit/simulator/test_schema.py`, `tests/unit/simulator/test_serialise.py`, `tests/unit/simulator/test_aggregator.py` |
 | FR-17 | Telemetry carries a per-vehicle sequence counter; the transport injects gaps, duplicates and out-of-order delivery; ingestion is idempotent | Duplicates never create a second measurement; gaps detectable from the counter (integration test) | M1, M2 | Verified | `tests/integration/test_ingestion_idempotence.py`, `tests/integration/test_kinesis_publisher.py`, `tests/unit/pipeline/test_handler.py`, `tests/unit/pipeline/test_latest_measurements.py` |
 | FR-18 | Each fault code carries a subset of the UDS DTC status bits (testFailed, pendingDTC, confirmedDTC, warningIndicatorRequested) with a cycle-based debounce, managed by a simulator fault manager; codes and status are stored by the pipeline and returned by the vehicle data tool; no UDS services are simulated | A fault present in one cycle is pending, not confirmed; present in N cycles it becomes confirmed (unit tests). Last item of M1; moves to v1.1 if M1 exceeds its time box | M1, M2, M5 | In progress | |
-| FR-19 | The pipeline handles processing errors without blocking the stream: partial batch failure reporting, capped retries, and a dead-letter queue (SQS) for records that keep failing | A malformed record ends in the dead-letter queue while the following records are processed (integration test on LocalStack; behaviour checked again in the AWS smoke test) | M2 | Planned | |
+| FR-19 | The pipeline handles processing errors without blocking the stream: partial batch failure reporting, capped retries, and a dead-letter queue (SQS) for records that keep failing | A malformed record ends in the dead-letter queue while the following records are processed (integration test on LocalStack; behaviour checked again in the AWS smoke test) | M2 | Verified | `tests/integration/test_ingestion_errors.py`, `tests/integration/test_local_ingestion_stack.py`, `tests/unit/pipeline/test_handler.py` |
 | FR-20 | In demo mode, each vehicle authenticates to IoT Core with its own X.509 certificate; the IoT policy restricts each vehicle to its own client ID and its own topic; no shared key | Publishing on another vehicle's topic is rejected (demo test); private keys never committed | M7 | Planned | |
 
 ## Non-functional requirements
@@ -89,8 +89,9 @@ requirement → code → test traceability.
   found in the table under the key of its identity, with the SHA-256 of its published bytes
   (`tests/integration/test_ingestion_end_to_end.py`). Both passed in the Integration tests job of run
   [49356744927](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/actions/runs/49356744927)
-  (2026-12-14, a manual run of the branch, LocalStack 2026.9.1). Known limit until FR-19, later in M2: a record
-  that fails the ingestion checks fails its whole batch, which is retried.
+  (2026-12-14, a manual run of the branch, LocalStack 2026.9.1). A record that can never be stored
+  is not in the table: it goes to the dead-letter queue with its bytes, and the records after it are still
+  processed (FR-19).
 - **FR-05:** `pipeline.query.latest_measurements` sends one `Query` on the vehicle's partition: sort key prefix
   `M#`, newest first, `Limit` N. The request is unit-tested (`tests/unit/pipeline/test_latest_measurements.py`)
   and the result is checked on LocalStack (`tests/integration/test_latest_measurements_query.py`, same run). Key
@@ -98,23 +99,43 @@ requirement → code → test traceability.
 - **FR-17:** the per-vehicle sequence counter and the transport defects (gaps, duplicates, reordering) are in
   place. Ingestion is idempotent, with one conditional `PutItem` per record. A record whose identity is already
   stored with the same bytes is skipped as a duplicate; with other bytes it is a conflict: the stored item stays
-  (the first write wins) and the function logs both hashes (`tests/unit/pipeline/test_handler.py`). On
-  LocalStack, records published twice and out of order leave the items of one in-order publication, a
-  conflicting record leaves the stored item unchanged, and a dropped message shows as a missing `seq`
-  (`pipeline.query.missing_seqs`) (`tests/integration/test_ingestion_idempotence.py`, same run). `seq` alone is
-  not a key across runs (message identity, [simulator spec](simulator-spec.md), section 5); one table holds one
-  fleet history, with no run identifier ([ADR-003](decisions/003-telemetry-storage.md)).
+  (the first write wins), the function logs both hashes and sends the conflicting record to the dead-letter
+  queue (`tests/unit/pipeline/test_handler.py`). On LocalStack, records published twice and out of order leave
+  the items of one in-order publication, a conflicting record leaves the stored item unchanged, and a dropped
+  message shows as a missing `seq` (`pipeline.query.missing_seqs`)
+  (`tests/integration/test_ingestion_idempotence.py`, same run). The same test now also finds the conflicting
+  record in the queue, with reason `conflict`, its bytes and the stored hash; that check passed in the run cited
+  under FR-19. `seq` alone is not a key across runs (message identity, [simulator spec](simulator-spec.md),
+  section 5); one table holds one fleet history, with no run identifier
+  ([ADR-003](decisions/003-telemetry-storage.md)).
+- **FR-19:** each part of the requirement, and what shows it:
+  - *Dead-letter queue.* The function sends a record that can never be stored to `vtda-ingest-dlq`, with its
+    bytes and the reason, at the first attempt, and processes the next one.
+    `tests/integration/test_ingestion_errors.py` publishes a malformed record between valid ones: every valid
+    record is stored, and the queue holds one message with the malformed bytes.
+  - *Partial batch failure reporting.* On an error that may pass, the function stops at that record and returns
+    its sequence number (`tests/unit/pipeline/test_handler.py`, stubbed clients). The mapping has
+    `ReportBatchItemFailures` (`tests/integration/test_local_ingestion_stack.py`).
+  - *Capped retries.* Five retries, then Lambda sends its failure record to the same queue. This is
+    configuration, checked by `test_local_ingestion_stack.py`; no integration test exercises the retries.
+
+  Both integration test files passed in the Integration tests job of run
+  [52826755258](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/actions/runs/52826755258)
+  (2026-12-30, a manual run of the branch, LocalStack 2026.9.1). This is shown on LocalStack only: the AWS smoke
+  test later in M2 checks the behaviour again. Permanent and retryable errors, and the accepted limits:
+  [ADR-004](decisions/004-ingestion-error-handling.md).
 - **NFR-03:** gitleaks scans staged changes in pre-commit and the PR or push commit range in CI, and the full
   history on the weekly schedule and on manual runs. First full-history scan in CI: 2026-10-08, run
   [37809150845](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/actions/runs/37809150845)
   (manual run: 2 commits scanned, the whole history at the time; no leaks found).
 - **NFR-04:** `vtda-ingest` has its own role, trusted by `lambda.amazonaws.com` only, with one inline policy
   (`infra/modules/lambda/iam.tf`), reviewed action by action in [ADR-003](decisions/003-telemetry-storage.md);
-  `tests/unit/test_decision_records.py` keeps the ADR's tables equal to the policy. Checkov 3.4.13 runs as a
-  pre-commit hook, so in `make lint` and the CI Lint job: zero failed checks, and each skip is an inline comment
-  with its reason, in `infra/modules/`. The open-source Checkov CLI reports no severity, so "without critical
-  findings" is applied as zero failed checks. LocalStack does not enforce IAM. Remaining: the AWS smoke test
-  later in M2 checks the policy on real AWS.
+  `tests/unit/test_decision_records.py` keeps the ADR's tables equal to the policy. The policy's fourth
+  statement allows `sqs:SendMessage` on the dead-letter queue only; it serves the function and the mapping's
+  on-failure destination. Checkov 3.4.13 runs as a pre-commit hook, so in `make lint` and the CI Lint job: zero
+  failed checks, and each skip is an inline comment with its reason, in `infra/modules/`. The open-source Checkov
+  CLI reports no severity, so "without critical findings" is applied as zero failed checks. LocalStack does not
+  enforce IAM. Remaining: the AWS smoke test later in M2 checks the policy on real AWS.
 - **NFR-05:** hadolint runs in pre-commit and in the CI Lint job; the Simulator image job builds the image and
   fails on any CRITICAL vulnerability found by Trivy (passed in run
   [45631793296](https://github.com/Gikaze/vehicle-telemetry-diagnostic-agent/actions/runs/45631793296),

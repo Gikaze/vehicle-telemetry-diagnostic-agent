@@ -111,7 +111,8 @@ The accepted trade-off is that a query across vehicles is not served by the key.
 ### Access policy of `vtda-ingest` (NFR-04 review)
 
 The function has its own role, trusted by `lambda.amazonaws.com` only, with one inline policy
-(`infra/modules/lambda/iam.tf`). Each action is scoped to the function's own log group, the stream or the table.
+(`infra/modules/lambda/iam.tf`). Each action is scoped to the function's own log group, the stream, the
+table or the dead-letter queue.
 
 | Action | Resource | Why it is needed |
 | --- | --- | --- |
@@ -122,7 +123,8 @@ The function has its own role, trusted by `lambda.amazonaws.com` only, with one 
 | `kinesis:GetRecords` | the stream | same page |
 | `kinesis:GetShardIterator` | the stream | same page |
 | `kinesis:ListShards` | the stream | same page |
-| `dynamodb:PutItem` | the table | the conditional write, the only call the function makes |
+| `dynamodb:PutItem` | the table | the conditional write, the only DynamoDB call the function makes |
+| `sqs:SendMessage` | the dead-letter queue | the function sends each record it rejects, and Lambda sends the mapping's failure records with the function's role ([on-failure destinations](https://docs.aws.amazon.com/lambda/latest/dg/kinesis-on-failure-destination.html)) |
 
 | Action | Basis |
 | --- | --- |
@@ -131,6 +133,8 @@ The function has its own role, trusted by `lambda.amazonaws.com` only, with one 
 | `logs:CreateLogGroup` | Terraform creates the log group. The [Lambda logging page](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html) lists this action among the permissions to upload logs, so leaving it out is a choice that the AWS smoke test checks |
 | `kms:Decrypt` | The stream is encrypted with the AWS managed key, which needs no custom IAM permission ([Kinesis and KMS](https://docs.aws.amazon.com/streams/latest/dev/permissions-user-key-KMS.html)) |
 | `dynamodb:GetItem` | The [DynamoDB actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazondynamodb.html) list no other action for PutItem; the stored item comes back in the PutItem error |
+| `sqs:GetQueueAttributes` | The on-failure destinations page asks only for `sqs:SendMessage` on an SQS queue; the AWS smoke test checks it |
+| `sqs:GetQueueUrl` | Same page; the queue's URL is configuration |
 
 The item that `ALL_OLD` returns is the function's own data, from the table it may already write. Checkov checks the
 Terraform in `make lint` and the CI Lint job. LocalStack does not enforce IAM; the AWS smoke test later in M2
@@ -139,7 +143,7 @@ checks this policy on real AWS.
 ## Consequences
 
 - **Positive:**
-  - One call per record, with no read before it.
+  - One DynamoDB call per record, with no read before it.
   - No request cost while idle: only the stored data is billed.
   - The same code and the same table definition run on LocalStack and on AWS.
 - **Negative / accepted trade-offs:**
@@ -147,11 +151,11 @@ checks this policy on real AWS.
     secondary index.
   - **One table holds one fleet history, with no run identifier.** A rerun with the same dates gives duplicates,
     and sequence gaps are per vehicle, not per session.
-  - **On a conflict the first write wins** and the function logs the conflict. What happens to the conflicting
-    record beyond the log is decided with FR-19.
+  - **On a conflict the first write wins** and the function logs the conflict. The conflicting record also
+    goes to the dead-letter queue ([ADR-004](004-ingestion-error-handling.md)).
 - **Follow-up:**
   - The AWS smoke test later in M2: the policy above, `logs:CreateLogGroup` included.
-  - FR-19: processing errors and conflicting records.
+  - Processing errors and conflicting records (FR-19): [ADR-004](004-ingestion-error-handling.md).
   - The vehicle data tool (M5) reads through `latest_measurements`.
 
 ## Business view

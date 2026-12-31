@@ -18,7 +18,9 @@ resource "aws_iam_role" "this" {
 # kinesis:SubscribeToShard (consumer resource; no enhanced fan-out consumer), kinesis:ListStreams
 # (the Lambda docs say an event source mapping does not need it), logs:CreateLogGroup (Terraform
 # creates the group), kms:Decrypt (the Kinesis docs require no custom permission for the AWS managed
-# key), dynamodb:GetItem (the Service Authorization Reference lists only PutItem for PutItem).
+# key), dynamodb:GetItem (the Service Authorization Reference lists only PutItem for PutItem),
+# sqs:GetQueueAttributes and sqs:GetQueueUrl (the Lambda docs ask only for the permission to send to
+# an SQS on-failure destination, and the queue's URL is configuration).
 # LocalStack does not enforce IAM: the AWS smoke test later in M2 checks this policy.
 data "aws_iam_policy_document" "access" {
   statement {
@@ -43,6 +45,12 @@ data "aws_iam_policy_document" "access" {
     sid       = "PutTelemetryItems"
     actions   = ["dynamodb:PutItem"]
     resources = [var.table_arn]
+  }
+
+  statement {
+    sid       = "SendToDeadLetterQueue"
+    actions   = ["sqs:SendMessage"]
+    resources = [var.dlq_arn]
   }
 }
 

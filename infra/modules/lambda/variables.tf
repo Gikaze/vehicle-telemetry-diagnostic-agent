@@ -28,14 +28,30 @@ variable "table_arn" {
   type        = string
 }
 
+variable "dlq_url" {
+  description = "URL of the dead-letter queue, given as DLQ_URL."
+  type        = string
+}
+
+variable "dlq_arn" {
+  description = "ARN of the dead-letter queue: the mapping's on-failure destination, and the only queue the role may send to."
+  type        = string
+}
+
+variable "maximum_retry_attempts" {
+  description = "Times the mapping retries a failed batch before it gives up. 5, a choice and not a calculation: the SDK already retries each call inside an invocation."
+  type        = number
+  default     = 5
+}
+
 variable "memory_size" {
-  description = "Memory in MB. 128, the minimum: the code is I/O-bound (one PutItem per record) and the zip holds no dependency beyond the runtime's boto3."
+  description = "Memory in MB. 128, the minimum: the code is I/O-bound (one PutItem per record, one SendMessage per rejected record) and the zip holds no dependency beyond the runtime's boto3."
   type        = number
   default     = 128
 }
 
 variable "timeout" {
-  description = "Timeout in seconds. 30: the 3 s default leaves no margin for a cold start plus up to batch_size sequential PutItem calls; a timed-out batch is retried, which the conditional write makes harmless."
+  description = "Timeout in seconds. 30: the 3 s default leaves no margin for a cold start plus up to batch_size sequential PutItem calls and one SendMessage per rejected record; a timed-out batch is retried, which the conditional write makes harmless for the table and which may send a message to the queue twice."
   type        = number
   default     = 30
 }
